@@ -17,11 +17,22 @@ authors = [
 ]
 
 dependencies = [
-    "zuspec-dataclasses",
-    "zuspec-ir-core",
+    # 0.2.0: JoinKind (activity_lower reads JoinSpec.kind as the enum).
+    "zuspec-ir-core>=0.2.0",
 ]
 
 [project.optional-dependencies]
+# The IR-driven path (pssc) is free of the dataclasses frontend; the
+# ``@zdc``-authored entry points (DataModelFactory, contracts, mmr enums)
+# import it lazily. Install this extra to use them.
+zdc = [
+    "zuspec-dataclasses",
+]
+# scenario/solver_paths.py finds dv-solve's C library and headers through the
+# installed dv_solve package, imported lazily.
+solver = [
+    "dv-solve>=0.2.3",
+]
 dev = [
     "pytest>=6.0",
     "pytest-benchmark",
@@ -52,6 +63,8 @@ namespaces = true
 
 [tool.setuptools.package-data]
 "zuspec.be.sw" = ["share/**/*"]
+# Compiled into the bridge .so by scenario/driver.py.
+"zuspec.be.sw.scenario" = ["cbridge/*.c", "cbridge/*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

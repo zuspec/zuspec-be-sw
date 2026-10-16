@@ -23,6 +23,28 @@ from typing import List, Tuple, Optional
 import zuspec.ir.core as ir
 
 
+
+
+def _c_escape(text: str) -> str:
+    """``text`` as the body of a C string literal. A string constant in the
+    IR holds its VALUE -- a newline is a newline -- so every character C
+    cannot hold in a literal is escaped."""
+    out = []
+    for c in text:
+        if c in '\\"':
+            out.append('\\' + c)
+        elif c == '\n':
+            out.append('\\n')
+        elif c == '\t':
+            out.append('\\t')
+        elif c == '\r':
+            out.append('\\r')
+        elif ord(c) < 0x20 or ord(c) == 0x7f:
+            out.append('\\%03o' % ord(c))
+        else:
+            out.append(c)
+    return "".join(out)
+
 class DmAsyncMethodGenerator:
     """
     Generates C coroutine code from datamodel async method definitions.
@@ -583,7 +605,7 @@ class DmAsyncMethodGenerator:
 
         # Multi-argument form: print(fmt, v1, v2, ...) -> fprintf(stdout, "fmt\n", v1, v2, ...)
         if len(args) >= 2 and isinstance(arg, ir.ExprConstant) and isinstance(arg.value, str):
-            fmt_str = arg.value.replace('\\', '\\\\').replace('"', '\\"')
+            fmt_str = _c_escape(arg.value)
             values = ", ".join(self._gen_expr(a) for a in args[1:])
             return f'fprintf(stdout, "{fmt_str}\\n", {values})'
 
@@ -595,7 +617,7 @@ class DmAsyncMethodGenerator:
         arg_code = self._gen_expr(arg)
         if isinstance(arg, ir.ExprConstant) and isinstance(arg.value, str):
             # String literal - escape and add newline
-            escaped = arg.value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+            escaped = _c_escape(arg.value)
             return f'fprintf(stdout, "{escaped}\\n")'
         else:
             # Variable - use %s format

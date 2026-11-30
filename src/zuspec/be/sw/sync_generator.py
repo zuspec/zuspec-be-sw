@@ -308,6 +308,10 @@ class SyncMethodGenerator:
         
         elif isinstance(expr, ir.ExprRefLocal):
             return expr.name
+
+        elif isinstance(expr, ir.ExprRefUnresolved):
+            # A C global or function by name, as the coroutine variant renders it.
+            return expr.name
         
         elif isinstance(expr, ir.ExprRefField):
             # Field access: self->field

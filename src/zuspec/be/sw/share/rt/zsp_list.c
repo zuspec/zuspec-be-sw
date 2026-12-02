@@ -57,7 +57,7 @@ void zsp_ptr_list_push_back(zsp_ptr_list_t *l, void *obj) {
 void zsp_obj_list_init(
     zsp_obj_list_t  *list,
     zsp_alloc_t     *alloc) {
-    zsp_object(list)->type = zsp_obj_list__type();
+    zsp_object(list)->type = &zsp_obj_list__type()->base;
     list->base.alloc = alloc;
     list->base.sz  = 0;
     list->base.ext = 0;

@@ -20,7 +20,7 @@ static void zsp_component_dtor(zsp_component_t *comp) {
 static void zsp_component__do_init(zsp_component_t *self) {
 
     // Call init_down execs
-    zsp_component_type(self)->init_down(self);
+    zsp_component_type(self)->init_down(zsp_struct(self));
 
     if (self->children) {
         zsp_component_t *c = self->children;
@@ -29,25 +29,25 @@ static void zsp_component__do_init(zsp_component_t *self) {
         while (c) {
             zsp_int_obj_map_iterator_t it;
 
-            zsp_component_type(c)->do_init(self);
+            zsp_component_type(c)->do_init(zsp_struct(c));
 
             // On the 'up' path, aggregate comp_type map
             for (it=zsp_int_obj_map_iter(&c->comp_t_m); 
                 zsp_int_obj_map_iter_valid(&it); zsp_int_obj_map_iter_next(&it)) {
                 int32_t i;
                 zsp_ptr_list_t *insts = 0;
-                zsp_ptr_list_t *c_insts = zsp_int_obj_map_iter_second(&it);
+                zsp_ptr_list_t *c_insts = (zsp_ptr_list_t *)zsp_int_obj_map_iter_second(&it);
                 zsp_component_type_t *comp_t = (zsp_component_type_t *)zsp_int_obj_map_iter_first(&it);
                 if (zsp_int_obj_map_exists(&self->comp_t_m, (intptr_t)comp_t)) {
-                    insts = zsp_int_obj_map_get(&self->comp_t_m, comp_t);
+                    insts = (zsp_ptr_list_t *)zsp_int_obj_map_get(&self->comp_t_m, (intptr_t)comp_t);
                 } else {
                     zsp_alloc_t *alloc = 0;
                     insts = zsp_ptr_list_new(alloc);
-                    zsp_int_obj_map_insert(&self->comp_t_m, (intptr_t)comp_t, insts);
+                    zsp_int_obj_map_insert(&self->comp_t_m, (intptr_t)comp_t, (zsp_object_t *)insts);
                 }
 
-                for (i=0; i<zsp_list(&c_insts)->sz; i++) {
-                    zsp_ptr_list_push_back(insts, zsp_ptr_list_at(&c_insts, i));
+                for (i=0; i<zsp_list(c_insts)->sz; i++) {
+                    zsp_ptr_list_push_back(insts, zsp_ptr_list_at(c_insts, i));
                 }
             }
 
@@ -59,12 +59,12 @@ static void zsp_component__do_init(zsp_component_t *self) {
             zsp_ptr_list_t *insts = 0;
             zsp_component_type_t *comp_t = zsp_component_type(self);
 
-            if (zsp_int_obj_map_exists(&self->comp_t_m, comp_t)) {
-                insts = (zsp_ptr_list_t *)zsp_int_obj_map_get(&self->comp_t_m, comp_t);
+            if (zsp_int_obj_map_exists(&self->comp_t_m, (intptr_t)comp_t)) {
+                insts = (zsp_ptr_list_t *)zsp_int_obj_map_get(&self->comp_t_m, (intptr_t)comp_t);
             } else {
                 zsp_alloc_t *alloc = 0;
                 insts = zsp_ptr_list_new(alloc);
-                zsp_int_obj_map_insert(&self->comp_t_m, (intptr_t)comp_t, insts);
+                zsp_int_obj_map_insert(&self->comp_t_m, (intptr_t)comp_t, (zsp_object_t *)insts);
             }
             zsp_ptr_list_push_back(insts, comp_t);
         }
@@ -72,7 +72,7 @@ static void zsp_component__do_init(zsp_component_t *self) {
 
     }
 
-    zsp_component_type(self)->init_up(self);
+    zsp_component_type(self)->init_up(zsp_struct(self));
 }
 
 zsp_component_type_t *zsp_component__type() {

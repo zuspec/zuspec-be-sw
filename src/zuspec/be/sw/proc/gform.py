@@ -26,8 +26,9 @@ a comparison finds it if the RTL shows random data there (``RV_IF_POISON``).
 clock: a module does all the clocks it can at once, while its neighbours stand still.
 What each module does is what it does in the RTL when ``has`` and ``room`` come at those
 times, so items and order on every channel are those of the RTL *if they do not depend
-on time*. A module that asks ``has`` to choose between inputs, or counts clocks,
-gives one of its possible results. A clock in which one action is alone goes the short way:
+on time*. A module for which that cannot be shown (``choice.py``: it does something else
+while an item is absent, say, or counts clocks) is refused, unless its source has the mark
+``(* fw_choice *)``: any of its possible results is right, and this gives one. A clock in which one action is alone goes the short way:
 that action's body, again while its guard holds and no other one does. Both are
 asked in each round, so nothing is assumed about which actions exclude each other.
 """
@@ -37,6 +38,7 @@ from typing import Dict, List, Mapping, Sequence, Set, Tuple
 
 import zuspec.ir.core as ir
 
+from .choice import depends_on_time
 from .expr import PRELUDE
 from .stmts import Functions, StmtEmitter, port_call, walk
 from .types import ProcError, Ty, TypeTable, c_ident
@@ -591,6 +593,13 @@ class GformProgram:
             m, (init, reset) = emitter()
             for s in actions:
                 m.action(s)             # refuses what is not a guarded action
+            if not blk.pragmas.get("fw_choice"):
+                why = depends_on_time(actions, blk.reset_body or [], set(m.regs), {
+                    r for r, (ty, _) in m.regs.items() if ty.width == 1 and not ty.count and not ty.struct})
+                if why:
+                    raise ProcError(f"the result of '{comp.name}' may depend on when items arrive, and C in runs "
+                                    f"does not keep that: {why[0]}. If each such result is right, say so: "
+                                    f"(* fw_choice *) before 'module'", why[1])
             for s in actions:
                 uses = _calls(s)
                 if not uses:

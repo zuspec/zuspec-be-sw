@@ -386,3 +386,51 @@ def test_runs_refuse():
         generate(steady(), dict(x=4))
     with pytest.raises(ProcError, match="a channel for 0 items"):
         generate(steady(), dict(m=0))
+
+
+# ---- results that depend on time
+
+def edited(src, *edits):
+    for old, new in edits:
+        assert src.count(old) == 1, old
+        src = src.replace(old, new)
+    return src
+
+
+#: ``on`` is 1 only while ``run`` is: ``start`` and ``beat`` exclude each other, but no guard says so.
+ON = [("bit run; bit [3:0] left;", "bit run, on; bit [3:0] left;"), ("run <= 1'b0; left <= 4'd0;", "run <= 1'b0; on <= 1'b0; left <= 4'd0;"),
+      ("left <= i.item.n; run <= 1'b1;", "left <= i.item.n; run <= 1'b1; on <= 1'b1;"),
+      ("if (run && left != 0 && m.room)", "if (on && left != 0 && m.room)"), ("run <= 1'b0; i.pop();", "run <= 1'b0; on <= 1'b0; i.pop();")]
+#: ``take`` and ``more`` exclude each other by the item.
+KINDS = ("      if (full && o.room) begin : give", "      if (m.has && m.item.n == 4'd5 && !full && o.room) begin : more sum <= 8'd1; m.pop(); end\n"
+         "      if (full && o.room) begin : give")
+
+
+@pytest.mark.parametrize("edits, text, line", [
+    ([("age != 0 && !full && m.has", "age != 0 && !full")], "'take' and 'tick' can both be ready", ": tick"),
+    ([("age != 0 && !full && m.has", "age != 0 && !full && !m.has")], "action 'tick' asks for 'm.has'", ": tick"),
+    ([("if (full && o.room)", "if (full && (o.room || !(m.has && sum[0])))")], "action 'give' asks for 'm.has'", ": give"),
+    ([("if (full && o.room)", "if (full && o.room == 1'b1)")], "action 'give' asks for 'o.room'", ": give"),
+    ([("cnt <= m.item.n; full <= 1'b1;", "cnt <= m.item.n; full <= 1'b1; if (o.room) sum <= 8'd0;")],
+     "action 'take' asks for 'o.room'", "if (o.room)"),
+    ([ON[0], *ON[2:]], "'start' and 'beat' can both be ready", ": beat"),            # `on` is not reset
+    ([*ON[:4]], "'start' and 'beat' can both be ready", ": beat"),                   # it stays 1
+    ([KINDS], "'take' and 'more' can both be ready", ": more"),
+])
+def test_runs_refuse_what_depends_on_time(edits, text, line):
+    src = edited(steady(), *edits)
+    with pytest.raises(ProcError, match=re.escape(text)) as e:
+        generate(src, {})
+    assert "(* fw_choice *)" in str(e.value)
+    assert line in (RV_IF + src).splitlines()[e.value.loc.line - 1]
+    generate(src)                               # clock by clock there is nothing to refuse
+    for m in "first", "second":
+        src = src.replace(f"module {m} ", f"(* fw_choice *) module {m} ")
+    generate(src, {})
+
+
+@pytest.mark.parametrize("edits", [
+    [], ON, [KINDS, ("if (m.has && !full) begin : take", "if (m.has && m.item.n == 4'd3 && !full) begin : take"),
+             ("age != 0 && !full && m.has", "age != 0 && !full && m.has && m.item.n == 4'd3")]])
+def test_runs_accept_what_does_not(edits):
+    generate(edited(steady(), *edits), {})

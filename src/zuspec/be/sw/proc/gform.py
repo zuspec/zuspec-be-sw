@@ -135,7 +135,7 @@ static inline void {name}_init({name}_t *s) {{
 }}
 /* as many clocks as an action fires in; returns whether there may be more */
 static int {name}_run({params}) {{
-    {name}_t s0 = *sp, *const s = &s0;
+{enter}
     uint32_t left = {clocks}u;
     int fired;
 {ports}
@@ -147,7 +147,7 @@ static int {name}_run({params}) {{
 {body}
 {count}
     }} while (fired && left && --left);
-    *sp = s0;
+{leave}
 {commit}
     return fired;
 }}
@@ -336,7 +336,21 @@ def _ring(c) -> int:
 
 class _RunModule(_Module):
     """The same, for many clocks in one call: port ``p`` has ``n_p`` items or
-    places, ``k_p`` of them are used, and ``d_p`` says that this clock uses one."""
+    places, ``k_p`` of them are used, and ``d_p`` says that this clock uses one.
+    Registers are worked on in a copy, ``s``; an array stays in place, at ``sp``."""
+
+    def arrays_in_place(self) -> None:
+        for n, (ty, c) in self.regs.items():
+            if ty.count:
+                self.regs[n] = self._names[0][n] = (ty, "sp->" + c[len("s->"):])
+
+    def enter_leave(self, name) -> Tuple[List[str], List[str]]:
+        """Takes the copy, and writes it back."""
+        if not any(ty.count for ty, _ in self.state):
+            return [f"{name}_t s0 = *sp, *const s = &s0;"], ["*sp = s0;"]
+        one = [c for ty, c in self.state if not ty.count]
+        return ([f"{name}_t s0, *const s = &s0;   /* without its arrays: they stay at sp */",
+                 *(f"s0.{c} = sp->{c};" for c in one)], [f"sp->{c} = s0.{c};" for c in one])
 
     def call_text(self, e, emitter):
         pc = port_call(e)
@@ -570,7 +584,9 @@ class GformProgram:
 
         def emitter():
             m = _RunModule(self.types, functions, ports)
-            return m, self._first(m, blk, n)
+            first = self._first(m, blk, n)
+            m.arrays_in_place()
+            return m, first
         with _located(blk):
             m, (init, reset) = emitter()
             for s in actions:
@@ -597,11 +613,13 @@ class GformProgram:
                    f"uint32_t k_{c} = 0;"]
             commit.append(f"{ch.c_name}_{'popped' if get else 'pushed'}(c_{c}, k_{c});")
         pad = lambda lines, k: "\n".join(" " * k + x for x in lines)
+        enter, leave = m.enter_leave(name)
         self._texts[name] = functions.text() + "\n" + _RUN_MODULE.format(
             name=name, clocks=RUN_CLOCKS, init="\n".join(init), reset="\n".join(reset),
             state="\n".join(f"    {self.types.declare(t, c)};" for t, c in m.state) or "    uint8_t none;",
             params=", ".join([f"{name}_t *sp", *(f"{ch.c_name} *c_{c_ident(p)}"
                                                  for p, (_, ch) in ports.items())]),
+            enter=pad(enter, 4), leave=pad(leave, 4),
             ports=pad(at, 4), alone=pad(alone, 8), commit=pad(commit, 4),
             locals=pad([*m.flags(ports), *m.copy_lines(),
                         *(f"    {d}" for d in m.declarations(" = {0}"))], 4),

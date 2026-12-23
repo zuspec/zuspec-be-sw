@@ -269,10 +269,10 @@ def test_reset_may_read_before_it_writes():
 
 # ---- many clocks at once
 
-def steady(buf=1):
+def steady(buf=1, design=DESIGN):
     """The design with results that do not depend on time: ``tick`` fires only
     with ``take``, and its write is the one that counts."""
-    src = DESIGN.replace("@B@", str(buf))
+    src = design.replace("@B@", str(buf))
     old = "if (age != 0 && !full) begin : tick"
     assert src.count(old) == 1
     return src.replace(old, "if (age != 0 && !full && m.has) begin : tick")
@@ -307,9 +307,9 @@ int main(void) {
 """
 
 
-def run_runs(d, room, edit=lambda t: t, slow=1, buf=1):
+def run_runs(d, room, edit=lambda t: t, slow=1, buf=1, design=DESIGN):
     """(the difference from ``cluster`` for the same input, items, busy calls)"""
-    p, ct = generate(steady(buf), room)
+    p, ct = generate(steady(buf, design), room)
     rc = {n: next(c for c in p._run_channels.values() if c.item == ct[n].item
                   and c.capacity == room.get(n, 2 * buf if n == "m" else buf)) for n in "io"}
     main = RUNS_MAIN.replace("UNPACK", p.types.unpack(ct["i"].item, "data")).replace("SLOW", str(slow))
@@ -331,6 +331,32 @@ def run_runs(d, room, edit=lambda t: t, slow=1, buf=1):
 def test_runs_give_the_same_items(tmp_path, room):
     diff, items, _ = run_runs(tmp_path, room)
     assert not diff and items > 5000
+
+
+def test_runs_leave_an_array_in_place(tmp_path):
+    """``second`` reads and writes its memory in runs, and no call copies it."""
+    room = dict(i=64, m=64, o=64)
+    text = generate(steady(design=ARRAY), room)[0].text()
+    run = {m: text[text.index(f"static int runs_{m}_run("):].split("\n}\n")[0] for m in "fs"}
+    assert "*sp = s0;" in run["f"] and "= *sp" in run["f"]          # no array: as a whole
+    assert not re.search(r"= \*sp|\*sp =|s0\.mem|s->mem", run["s"].replace("sp->mem", ""))
+    assert run["s"].count("sp->mem[") >= 8                          # read and written, alone and not
+    assert "s0.sum = sp->sum;" in run["s"] and "sp->sum = s0.sum;" in run["s"]
+    diff, items, _ = run_runs(tmp_path, room, design=ARRAY)
+    assert not diff and items > 5000
+
+
+@pytest.mark.parametrize("old, new", [
+    (r"sp->mem\[[^;]*\] = ([^;]*);", r"(void)(\1);"),     # nothing is written
+    (r"sp->sum = s0\.sum;", ""),                 # a register is not written back
+])
+def test_planted_error_with_an_array_is_seen(tmp_path, old, new):
+    def edit(t):
+        at = t.index("static int runs_s_run(")
+        t2, n = re.subn(old, new, t[at:])
+        assert n
+        return t[:at] + t2
+    assert run_runs(tmp_path, dict(i=8, m=8, o=8), edit, design=ARRAY)[0]
 
 
 def test_a_run_is_long(tmp_path):

@@ -435,6 +435,19 @@ def test_runs_accept_what_does_not(edits):
     generate(edited(steady(), *edits), {})
 
 
+@pytest.mark.parametrize("other, ok", [("4'(1 + 2)", True), ("4'(4 + 8)", False), ("4'd4", False)])
+def test_runs_know_signed_constants_apart(other, ok):
+    """`4'(4 + 8)` of an `int` is -4: not 3 of the same type. Against a constant of another type nothing is claimed."""
+    src = edited(steady(), KINDS, ("if (m.has && !full) begin : take", "if (m.has && m.item.n == 4'(4 + 8) && !full) begin : take"),
+                 ("m.item.n == 4'd5", f"m.item.n == {other}"),
+                 ("age != 0 && !full && m.has", "age != 0 && !full && m.has && m.item.n == 4'(4 + 8)"))
+    if ok:
+        generate(src, {})
+    else:
+        with pytest.raises(ProcError, match="can both be ready"):
+            generate(src, {})
+
+
 #: The same with the first module two levels down.
 LEVELS = DESIGN.replace("@B@", "1").replace("module top (", """module inner (input bit clk, input bit rst, rv_if.cons i, rv_if.prod m);
   if (1) begin : g first f (.*); end

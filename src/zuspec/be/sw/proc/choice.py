@@ -43,20 +43,39 @@ def _key(x):
     return x if isinstance(x, (int, str, enum.Enum, type(None))) else repr(x)
 
 
-def _constant(e) -> Optional[int]:
-    """The value of a constant that is not negative; None for anything else."""
+def _value(e) -> Optional[int]:
+    """The value of a constant expression; None for anything else."""
     v = None
     if isinstance(e, ir.ExprConstant) and isinstance(e.value, int):
         v = int(e.value)
     elif isinstance(e, ir.ExprCast) and isinstance(e.target_type, ir.DataTypeInt):
-        v = _constant(e.value)
-        t = e.target_type
-        if v is not None and (t.bits < 1 or v >> (t.bits - bool(t.signed))):
-            v = None
+        v, t = _value(e.value), e.target_type
+        if v is not None:
+            v = None if t.bits < 1 else v & (1 << t.bits) - 1
+        if v is not None and t.signed and v >> t.bits - 1:
+            v -= 1 << t.bits
     elif isinstance(e, ir.ExprBin) and e.op is ir.BinOp.Add:
-        a, b = _constant(e.lhs), _constant(e.rhs)
-        v = a + b if a is not None and b is not None and a + b < 1 << 31 else None
-    return v if v is not None and 0 <= v < 1 << 31 else None
+        a, b = _value(e.lhs), _value(e.rhs)
+        v = a + b if a is not None and b is not None else None
+    return v if v is not None and abs(v) < 1 << 31 else None
+
+
+def _signed(e) -> Optional[int]:
+    """The width of a constant that is cast to a signed type; None for any other."""
+    t = e.target_type if isinstance(e, ir.ExprCast) else None
+    return t.bits if isinstance(t, ir.DataTypeInt) and t.signed else None
+
+
+def _exclude(c: tuple, d: tuple) -> bool:
+    """Whether two conditions "equal" are never true together. A negative constant (3'(4) of an `int` is -4) may equal the
+    same item as a positive one of another type, so then the types must be the same."""
+    return c[1] == d[1] and c[2] != d[2] and (min(c[2], d[2]) >= 0 or c[3] == d[3] is not None)
+
+
+def _constant(e) -> Optional[int]:
+    """The value of a constant that is not negative; None for anything else."""
+    v = _value(e)
+    return v if v is not None and v >= 0 else None
 
 
 def _available(e) -> Optional[Tuple[str, str]]:
@@ -127,9 +146,9 @@ class _Action:
             cmp = e.left, e.ops[0], e.comparators[0]
         if cmp and cmp[1] in _EQ:
             for x, y in (cmp[0], cmp[2]), (cmp[2], cmp[0]):
-                c = _constant(y)
+                c = _value(y)
                 if c is not None:
-                    f = ("is", ("equal", _key(x), c))
+                    f = ("is", ("equal", _key(x), c, _signed(y)))
                     return f if _EQ[cmp[1]] else ("not", f)
         return ("is", ("other", _key(e)))
 
@@ -253,7 +272,7 @@ def depends_on_time(actions: Sequence[ir.StmtIf], reset_body, regs: Set[str],
     equal = [c for c in conditions if c[0] == "equal"]
     for i, c in enumerate(equal):
         for d in equal[i + 1:]:
-            if c[1] == d[1]:
+            if _exclude(c, d):
                 possible &= ~(t.true[t.at[c]] & t.true[t.at[d]])
     ready = {a.name: t.cases(a.guard) for a in acts}
     reached = _reached(t, possible, acts, [ready[a.name] for a in acts], reset_body)

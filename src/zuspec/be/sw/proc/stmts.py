@@ -1,0 +1,437 @@
+"""SystemVerilog statements and functions in C.
+
+:class:`StmtEmitter` keeps the control flow of the source: an ``if`` stays an
+``if`` and a loop a loop. What a process adds, its waits, is in :mod:`.pform`.
+
+The intermediate form has the names of locals but not the blocks around them.
+Where two locals with one name could be mixed up, the program is refused.
+"""
+import dataclasses as dc
+from typing import Dict, FrozenSet, List, Mapping, Optional, Tuple
+
+import zuspec.ir.core as ir
+
+from .expr import ExprEmitter
+from .types import ProcError, Ty, TypeTable, c_ident, const, mask, word
+from .widths import Scope
+
+_AUG = {ir.AugOp.Add: ir.BinOp.Add, ir.AugOp.Sub: ir.BinOp.Sub, ir.AugOp.Mult: ir.BinOp.Mult,
+        ir.AugOp.Div: ir.BinOp.Div, ir.AugOp.Mod: ir.BinOp.Mod,
+        ir.AugOp.BitAnd: ir.BinOp.BitAnd, ir.AugOp.BitOr: ir.BinOp.BitOr,
+        ir.AugOp.BitXor: ir.BinOp.BitXor, ir.AugOp.LShift: ir.BinOp.LShift,
+        ir.AugOp.RShift: ir.BinOp.RShift}
+_LOOPS = (ir.StmtFor, ir.StmtWhile)
+SELECTS = (ir.ExprSubscript, ir.ExprPartSelect)
+
+
+def children(node) -> list:
+    """The expressions and statements directly in ``node``."""
+    out = []
+    for f in dc.fields(node):
+        v = getattr(node, f.name)
+        for x in v if isinstance(v, (list, tuple)) else (v,):
+            if isinstance(x, (ir.Expr, ir.Stmt)) or type(x).__name__ == "ExprStructField":
+                out.append(x)
+    return out
+
+
+def walk(node):
+    yield node
+    for c in children(node):
+        yield from walk(c)
+
+
+def waits(stmts) -> bool:
+    return any(isinstance(n, ir.ExprAwait) for s in stmts for n in walk(s))
+
+
+def _leaves(stmts) -> bool:
+    """Whether a loop with the body ``stmts`` has a way out in its body."""
+    for s in stmts:
+        if isinstance(s, (ir.StmtBreak, ir.StmtReturn)):
+            return True
+        inner = [c for c in children(s) if isinstance(c, ir.Stmt)]
+        if isinstance(s, _LOOPS):
+            if any(isinstance(n, ir.StmtReturn) for c in inner for n in walk(c)):
+                return True
+        elif _leaves(inner):
+            return True
+    return False
+
+
+def forever(s) -> bool:
+    return isinstance(s, ir.StmtWhile) and isinstance(s.test, ir.ExprConstant) and bool(s.test.value)
+
+
+def port_call(e) -> Optional[Tuple[str, str, List[ir.Expr]]]:
+    """``x.get(v)`` as ("x", "get", [v]); None for anything else."""
+    if isinstance(e, ir.ExprAwait):
+        e = e.value
+    if not isinstance(e, ir.ExprCall) or not isinstance(e.func, ir.ExprAttribute):
+        return None
+    h = e.func.value
+    if not isinstance(h, ir.ExprHierarchical) or len(h.elements) != 1:
+        return None
+    return h.elements[0].name, e.func.attr, list(e.args)
+
+
+class Functions:
+    """The functions of one module as static C functions, made on first use.
+    ``prefix`` keeps them apart from those of other modules."""
+
+    def __init__(self, types: TypeTable, funcs=(), prefix: str = "fn"):
+        self.types, self.prefix = types, prefix
+        self._funcs = {f.name: f for f in funcs}
+        self._done: Dict[str, Optional[str]] = {}
+
+    @staticmethod
+    def _name(e: ir.ExprCall) -> Optional[str]:
+        return getattr(e.func, "name", None)
+
+    def type(self, e: ir.ExprCall) -> Optional[Ty]:
+        f = self._funcs.get(self._name(e))
+        if f is None:
+            raise ProcError(f"a call of '{self._name(e) or type(e.func).__name__}', "
+                            "which is not a function of this module")
+        return self.types.ty(f.returns)
+
+    def call(self, e: ir.ExprCall, em: ExprEmitter) -> str:
+        f = self._funcs[self._name(e)]
+        self._make(f)
+        params = f.args.args
+        if len(e.args) != len(params) or getattr(e, "keywords", None):
+            raise ProcError(f"'{f.name}' has {len(params)} arguments, called with {len(e.args)}")
+        args = [em.assign(a, self.types.ty(p.datatype)) for a, p in zip(e.args, params)]
+        return f"{self._c_name(f)}({', '.join(args)})"
+
+    def _c_name(self, f) -> str:
+        return f"{self.prefix}_{c_ident(f.name)}"
+
+    def _make(self, f) -> None:
+        if f.name in self._done:
+            if self._done[f.name] is None:
+                raise ProcError(f"function '{f.name}' calls itself")
+            return
+        self._done[f.name] = None
+        ret = self.types.ty(f.returns)
+        body = StmtEmitter(self.types, self, "v_", ret)
+        params = []
+        for p in f.args.args:
+            t = self.types.ty(p.datatype)
+            body.declare(p.arg, t, param=True)
+            params.append(f"{self.types.store(t)} v_{c_ident(p.arg)}")
+        if not _returns(f.body):
+            raise ProcError(f"function '{f.name}' can end without a return",
+                            getattr(f, "loc", None))
+        body.block(f.body)
+        self._done[f.name] = "\n".join(
+            [f"static inline {self.types.store(ret)} {self._c_name(f)}"
+             f"({', '.join(params) or 'void'}) {{",
+             *(f"    {d}" for d in body.declarations(" = {0}")), *body.lines, "}\n"])
+        # Functions it calls were finished first: put it after them.
+        self._done[f.name] = self._done.pop(f.name)
+
+    def text(self) -> str:
+        return "\n".join(t for t in self._done.values() if t)
+
+
+def _returns(stmts) -> bool:
+    """Whether every way through ``stmts`` ends in a return."""
+    for s in stmts:
+        if isinstance(s, ir.StmtReturn) or forever(s) and not _leaves(s.body):
+            return True
+        if isinstance(s, ir.StmtIf) and _returns(s.body) and _returns(s.orelse):
+            return True
+    return False
+
+
+class StmtEmitter(Scope):
+    """Statements as C lines. It is also the scope of their expressions.
+
+    ``prefix`` stands before each local: ``l->`` for a process, whose locals
+    live in its frame. ``returns`` is the type of a function, None for a
+    process."""
+
+    def __init__(self, types: TypeTable, functions: Functions, prefix: str,
+                 returns: Optional[Ty] = None):
+        super().__init__(types)
+        self.functions, self.prefix, self.returns = functions, prefix, returns
+        self.em = ExprEmitter(self)
+        self.lines: List[str] = []
+        self.locals: List[Tuple[Ty, str]] = []
+        self._c_names = set()
+        #: One dict for each statement list around the current place. A name
+        #: maps to None where it could mean one of two locals.
+        self._names: List[Dict[str, Optional[Tuple[Ty, str]]]] = [{}]
+        self._depth = 0
+
+    # ---- the scope
+
+    def lookup(self, name):
+        for d in reversed(self._names):
+            if name in d:
+                if d[name] is None:
+                    raise ProcError(f"'{name}' is declared more than once here: "
+                                    "give each its own name")
+                return d[name]
+        return None
+
+    def call_type(self, e):
+        if port_call(e):
+            raise ProcError("a channel call inside an expression")
+        return self.functions.type(e)
+
+    def call_text(self, e, emitter):
+        return self.functions.call(e, emitter)
+
+    def declare(self, name: str, ty: Ty, param: bool = False) -> None:
+        c = c_ident(name)
+        while c in self._c_names:
+            c += "_"
+        self._c_names.add(c)
+        self._names[-1][name] = (ty, self.prefix + c)
+        if not param:
+            self.locals.append((ty, c))
+
+    def declarations(self, init: str = "") -> List[str]:
+        """The locals, for a function (with ``init``) or a frame."""
+        p = self.prefix if init else ""
+        return [f"{self.types.store(t)} {p}{c}{init};" for t, c in self.locals]
+
+    # ---- statements
+
+    def out(self, text: str) -> None:
+        self.lines.append("    " * (self._depth + 1) + text)
+
+    def block(self, stmts) -> None:
+        """A statement list, with its own locals."""
+        self._names.append({})
+        self.list(stmts)
+        self._names.pop()
+
+    def list(self, stmts, top: bool = False) -> None:
+        for i, s in enumerate(stmts):
+            try:
+                loop_var = None
+                if isinstance(s, ir.StmtAnnAssign):
+                    self._decl(s, stmts[i + 1:], top)
+                elif isinstance(s, ir.StmtFor) and i and _decl_of(stmts[i - 1], s.target):
+                    loop_var = s.target.name
+                    self.stmt(s)
+                else:
+                    self.stmt(s)
+                if loop_var and self._shadows:
+                    self._names[-1][loop_var] = None
+            except ProcError as err:
+                if err.loc is None:
+                    err.loc = getattr(s, "loc", None)
+                raise
+
+    _shadows = False
+
+    def _decl(self, s: ir.StmtAnnAssign, rest, top: bool) -> None:
+        name = s.target.name
+        ty = self.types.ty(s.ir_type, name)
+        # The blocks are gone, so where this local ends is not known, except
+        # for a loop variable declared in its loop.
+        self._shadows = any(name in d for d in self._names)
+        if self._shadows and not (rest and isinstance(rest[0], ir.StmtFor)
+                                  and _decl_of(s, rest[0].target)):
+            raise ProcError(f"'{name}' is declared more than once here: give each its own name")
+        # The initial value may use an outer local of the same name.
+        value = None if s.value is None else self.em.assign(s.value, ty)
+        self.declare(name, ty)
+        if value is not None:
+            self.out(f"{self.lookup(name)[1]} = {value};")
+        elif not top:
+            # What it has from the last time depends on its lifetime (static
+            # or automatic), which is not in the IR: it must not be read.
+            whole = frozenset(f.name for f in self.types.structs[ty.struct].fields) \
+                if ty.struct else frozenset([""])
+            _Given(name, whole).flow(rest, frozenset())
+
+    def stmt(self, s: ir.Stmt) -> None:
+        if isinstance(s, ir.StmtAssign):
+            if s.pragmas.get("nonblocking"):
+                raise ProcError("a nonblocking assignment is not supported here")
+            if len(s.targets) != 1:
+                raise ProcError("an assignment to more than one target")
+            self.assign(s.targets[0], s.value)
+        elif isinstance(s, ir.StmtAugAssign):
+            if s.op not in _AUG:
+                raise ProcError(f"assignment operator {s.op.name} is not supported")
+            self.assign(s.target, ir.ExprBin(lhs=s.target, op=_AUG[s.op], rhs=s.value, loc=s.loc))
+        elif isinstance(s, ir.StmtIf):
+            self.out(f"if ({self.em.true(s.test)}) {{")
+            self._nest(s.body)
+            if s.orelse:
+                self.out("} else {")
+                self._nest(s.orelse)
+            self.out("}")
+        elif isinstance(s, ir.StmtWhile):
+            self._no_else(s)
+            if forever(s) and not _leaves(s.body) and not waits(s.body):
+                raise ProcError("a loop without an end and without a wait")
+            self.out(f"while ({self.em.true(s.test)}) {{")
+            self._nest(s.body)
+            self.out("}")
+        elif isinstance(s, ir.StmtFor):
+            self._for(s)
+        elif isinstance(s, ir.StmtBreak):
+            self.out("break;")
+        elif isinstance(s, ir.StmtContinue):
+            self.out("continue;")
+        elif isinstance(s, ir.StmtReturn):
+            if self.returns is None or s.value is None:
+                raise ProcError("a return without a function or without a value")
+            self.out(f"return {self.em.assign(s.value, self.returns)};")
+        elif isinstance(s, ir.StmtPass):
+            pass
+        elif isinstance(s, ir.StmtExpr) and port_call(s.expr):
+            self.channel_call(*port_call(s.expr))
+        else:
+            what = s.expr if isinstance(s, ir.StmtExpr) else s
+            raise ProcError(f"statement {type(what).__name__} is not supported")
+
+    def channel_call(self, port: str, method: str, args: List[ir.Expr]) -> None:
+        raise ProcError("a channel call outside a process")
+
+    def _nest(self, stmts) -> None:
+        self._depth += 1
+        self.block(stmts)
+        self._depth -= 1
+
+    @staticmethod
+    def _no_else(s) -> None:
+        if s.orelse:
+            raise ProcError("an else of a loop is not supported")
+
+    def _for(self, s: ir.StmtFor) -> None:
+        self._no_else(s)
+        it = s.iter
+        if not (isinstance(it, ir.ExprCall) and getattr(it.func, "name", None) == "range"
+                and len(it.args) == 3 and isinstance(it.args[2], ir.ExprConstant)
+                and it.args[2].value and isinstance(s.target, ir.ExprRefLocal)):
+            raise ProcError("a for loop that is not 'v in range(first, stop, constant)'")
+        first, stop, k = it.args[0], it.args[1], int(it.args[2].value)
+        op = ir.CmpOp.Lt if k > 0 else ir.CmpOp.Gt
+        # zuspec-fe-sv has 'v <= b' as a stop at b + 1, which wraps when b is
+        # the largest value. 'v < b + 1' in the source looks the same here,
+        # and differs only for that b.
+        if isinstance(stop, ir.ExprBin) and isinstance(stop.rhs, ir.ExprConstant) \
+                and not stop.rhs.width and stop.rhs.value == 1 \
+                and stop.op is (ir.BinOp.Add if k > 0 else ir.BinOp.Sub):
+            stop, op = stop.lhs, ir.CmpOp.LtE if k > 0 else ir.CmpOp.GtE
+        v, loc = s.target, s.loc
+        test = ir.ExprCompare(left=v, ops=[op], comparators=[stop], loc=loc)
+        step = ir.ExprBin(lhs=v, op=ir.BinOp.Add if k > 0 else ir.BinOp.Sub,
+                          rhs=ir.ExprConstant(value=abs(k), loc=loc), loc=loc)
+        ty, c = self._path(v)
+        self.out(f"for ({c} = {self.em.assign(first, ty)}; {self.em.true(test)}; "
+                 f"{c} = {self.em.assign(step, ty)}) {{")
+        self._nest(s.body)
+        self.out("}")
+
+    # ---- targets
+
+    def _path(self, e: ir.Expr) -> Tuple[Ty, str]:
+        """A local or a field of one, as a C lvalue."""
+        if isinstance(e, ir.ExprRefLocal):
+            known = self.lookup(e.name)
+            if known is None:
+                raise ProcError(f"unknown name '{e.name}'", e.loc)
+            return known
+        if isinstance(e, ir.ExprAttribute):
+            t, c = self._path(e.value)
+            f = self.types.structs[t.struct].field(e.attr) if t.struct else None
+            if f is None:
+                raise ProcError(f"no struct field '{e.attr}' here", e.loc)
+            return f.ty, f"{c}.{f.c_name}"
+        raise ProcError(f"an assignment to {type(e).__name__} is not supported here", e.loc)
+
+    def assign(self, to: ir.Expr, value: ir.Expr) -> None:
+        if not isinstance(to, SELECTS):
+            t, c = self._path(to)
+            self.out(f"{c} = {self.em.assign(value, t)};")
+            return
+        t, c = self._path(to.value)
+        if t.struct:
+            raise ProcError("an assignment to bits of a struct: name the field", to.loc)
+        one = isinstance(to, ir.ExprSubscript)
+        if one and isinstance(to.slice, ir.ExprSlice):
+            raise ProcError("an assignment to a slice is not supported", to.loc)
+        width, base = (1, to.slice) if one else (to.width, to.base)
+        W = max(t.width, width)
+        w, n = word(W), 64 if W <= 64 else 128
+        self.out(f"{c} = zsp_ins{n}({c}, {self.em.position(base)}, {const(mask(width), W)}, "
+                 f"({w}){self.em.assign(value, Ty(width))}, {const(mask(t.width), W)});")
+
+
+def _decl_of(s, target) -> bool:
+    return isinstance(s, ir.StmtAnnAssign) and s.value is not None \
+        and isinstance(target, ir.ExprRefLocal) and s.target.name == target.name
+
+
+class _Given:
+    """Refuses a read of a local before it has a value. ``whole`` are the
+    fields of the local (one, without a name, for a plain value)."""
+
+    def __init__(self, name: str, whole: FrozenSet[str]):
+        self.name, self.whole = name, whole
+
+    def _is(self, e) -> bool:
+        return isinstance(e, ir.ExprRefLocal) and e.name == self.name
+
+    def read(self, e, have) -> None:
+        if self._is(e):
+            if have < self.whole:
+                raise ProcError(f"'{self.name}' may be read before it has a value: declare it "
+                                "at the top of the process, or give it a value first", e.loc)
+        elif isinstance(e, ir.ExprAttribute) and self._is(e.value) and e.attr in have:
+            pass
+        else:
+            for c in children(e):
+                self.read(c, have)
+
+    def write(self, to, have):
+        if self._is(to):
+            return self.whole
+        if isinstance(to, ir.ExprAttribute) and self._is(to.value):
+            return have | {to.attr}
+        self.read(to, have)
+        return have
+
+    def flow(self, stmts, have):
+        """What has a value after ``stmts``; None if their end is not reached."""
+        for s in stmts:
+            if isinstance(s, ir.StmtAssign):
+                self.read(s.value, have)
+                for t in s.targets:
+                    have = self.write(t, have)
+            elif isinstance(s, ir.StmtAnnAssign):
+                if s.value is not None:
+                    self.read(s.value, have)
+                if s.target.name == self.name:
+                    return self.whole       # another local: checked by itself
+            elif isinstance(s, ir.StmtIf):
+                self.read(s.test, have)
+                a, b = self.flow(s.body, have), self.flow(s.orelse, have)
+                if a is None and b is None:
+                    return None
+                have = b if a is None else a if b is None else a & b
+            elif isinstance(s, ir.StmtWhile):
+                self.read(s.test, have)
+                self.flow(s.body, have)
+            elif isinstance(s, ir.StmtFor):
+                self.read(s.iter, have)
+                have = self.write(s.target, have)
+                self.flow(s.body, have)
+            elif isinstance(s, ir.StmtExpr) and port_call(s.expr) \
+                    and port_call(s.expr)[1] == "get":
+                for a in port_call(s.expr)[2]:
+                    have = self.write(a, have)
+            else:
+                self.read(s, have)
+                if isinstance(s, (ir.StmtBreak, ir.StmtContinue, ir.StmtReturn)):
+                    return None
+        return have

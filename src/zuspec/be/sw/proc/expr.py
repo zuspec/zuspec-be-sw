@@ -27,6 +27,11 @@ static inline T zsp_shr##N(T a, uint64_t n) { return n < N ? a >> n : 0; } \\
 /* a from bit n, which may be below 0 */ \\
 static inline T zsp_sel##N(T a, int64_t n) { \\
     return n >= 0 ? zsp_shr##N(a, (uint64_t)n) : zsp_shl##N(a, -(uint64_t)n); } \\
+/* a with the bits m from bit n replaced by v; what falls outside all is dropped */ \\
+static inline T zsp_ins##N(T a, int64_t n, T m, T v, T all) { \\
+    m = zsp_sel##N(m, n < -N ? N : n > N ? -N : -n); \\
+    v = zsp_sel##N(v, n < -N ? N : n > N ? -N : -n); \\
+    return ((a & ~m) | v) & all; } \\
 static inline T zsp_div##N(T a, T b) { return b ? a / b : 0; } \\
 static inline T zsp_mod##N(T a, T b) { return b ? a % b : 0; } \\
 /* s: the sign bit; the result is not masked */ \\
@@ -200,13 +205,17 @@ class ExprEmitter:
                 return const(0, W)
             a = f"({a} >> {n})" if n > 0 else f"({a} << {-n})" if n < 0 else a
             return a if n >= 0 and t.width - n <= width else cut(a, width, W)
+        n = self.position(base)
+        return cut(f"zsp_sel{_bits(W)}({a}, {n})", width, W)
+
+    def position(self, base: ir.Expr) -> str:
+        """The bit position ``base`` of a select, as an ``int64_t``."""
         n, tn = self.own(base)
         if tn.width > 64:
             raise ProcError(f"a select at a position of {tn.width} bits is not supported")
         # x[b -: w] starts at b - (w - 1), which an unsigned type of 32 bits
         # or more cannot tell from a large position: read it as signed.
-        n = self.extend(n, Ty(tn.width, tn.signed or tn.width >= 32), 64, True)
-        return cut(f"zsp_sel{_bits(W)}({a}, (int64_t){n})", width, W)
+        return "(int64_t)" + self.extend(n, Ty(tn.width, tn.signed or tn.width >= 32), 64, True)
 
     def _leaf(self, e: ir.Expr, t: Ty) -> str:
         """An expression that nothing around it widens: its value, masked to

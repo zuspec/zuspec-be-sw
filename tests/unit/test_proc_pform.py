@@ -1,0 +1,222 @@
+"""P-form processes as C coroutines: small modules read by zuspec-fe-sv, built
+with gcc against zuspec-rt-core and run."""
+import subprocess
+
+import pytest
+
+pyslang = pytest.importorskip("pyslang")
+pytest.importorskip("zuspec.fe.sv")
+import zuspec.rt.core as rt
+from zuspec.be.sw.proc import PformProgram, ProcError
+from zuspec.fe.sv.config import SVToZuspecConfig
+from zuspec.fe.sv.error import ErrorReporter
+from zuspec.fe.sv.module_mapper import ModuleMapper
+from zuspec.fe.sv.type_mapper import TypeMapper
+
+RV_IF = """
+interface rv_if #(type T = logic) (input logic clk, input logic rst);
+  logic valid, ready; T data;
+  task automatic get(output T d); @(posedge clk); d = data; endtask
+  task automatic put(input T d); @(posedge clk); data <= d; endtask
+  modport cons (input clk, rst, valid, data, output ready, import get);
+  modport prod (input clk, rst, ready, output valid, data, import put);
+endinterface
+package tp;
+  typedef struct packed { logic [7:0] a; logic [3:0] n; } desc_t;
+  typedef struct packed { logic [99:0] w; logic l; } wide_t;
+endpackage
+"""
+
+#: The source feeds the numbers from the command line, the sink prints.
+MAIN = """
+#include <stdio.h>
+#include <stdlib.h>
+#include "zsp_alloc.h"
+static IN in; static OUT out;
+static int argn; static char **argv_;
+static zsp_frame_t *task(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a, zsp_task_func f) {
+    (void)a; (void)tb;
+    if (idx) return th->leaf;
+    zsp_frame_t *r = zsp_timebase_alloc_frame(th, 8, f); r->idx = 1; return r; }
+static zsp_frame_t *source(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {
+    static int i = 1;
+    zsp_frame_t *r = task(tb, th, idx, a, source);
+    if (idx) {
+        while (i < argn && in.n < sizeof(in.q) / sizeof(in.q[0])) {
+            uint64_t v = strtoull(argv_[i++], 0, 0);
+            in.q[in.w] = FROM(v); IN_push(tb, &in); }
+        if (i < argn) in.putter = th;
+        th->flags |= ZSP_THREAD_FLAGS_BLOCKED; }
+    return r; }
+static zsp_frame_t *sink(zsp_timebase_t *tb, zsp_thread_t *th, int idx, va_list *a) {
+    zsp_frame_t *r = task(tb, th, idx, a, sink);
+    if (idx) {
+        while (out.n) { printf("%llu\\n", (unsigned long long)TO(out.q[out.r])); OUT_pop(tb, &out); }
+        out.getter = th; th->flags |= ZSP_THREAD_FLAGS_BLOCKED; }
+    return r; }
+int main(int c, char **v) {
+    zsp_alloc_t al; zsp_timebase_t tb; eng_ports_t p = {.i = &in, .o = &out};
+    argn = c; argv_ = v;
+    zsp_alloc_malloc_init(&al); zsp_timebase_init(&tb, &al, ZSP_TIME_NS);
+    zsp_timebase_thread_create(&tb, eng, 0, &p);
+    zsp_timebase_thread_create(&tb, sink, 0);
+    zsp_timebase_thread_create(&tb, source, 0);
+    while (zsp_timebase_run(&tb)) ;
+    return 0; }
+"""
+
+
+def generate(body, ti="logic [7:0]", to="logic [7:0]", caps=(1, 1), extra=""):
+    """The program for a module with the always body ``body``."""
+    src = f"""
+module eng (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o);
+  import tp::*;
+{extra}
+  always begin
+{body}
+  end
+endmodule
+module top (input logic clk, input logic rst);
+  import tp::*;
+  rv_if #(.T({ti})) a (.clk(clk), .rst(rst));
+  rv_if #(.T({to})) b (.clk(clk), .rst(rst));
+  eng u (.clk(clk), .rst(rst), .i(a.cons), .o(b.prod));
+endmodule
+"""
+    c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
+    for text, name in ((RV_IF, "rv_if.sv"), (src, "m.sv")):
+        c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(text, sm, name))
+    errs = [d for d in c.getAllDiagnostics() if d.isError()]
+    assert not errs, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errs)
+    top = next(t for t in c.getRoot().topInstances if t.name == "top")
+    types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
+    mm = ModuleMapper(types.map_type)
+    comp = mm.map(next(m for m in top.body if m.name == "u"))
+    assert comp is not None, [str(e) for e in mm.reporter.errors]
+    p = PformProgram(types.types)
+    chans = {e.name: p.channel(e.api_params["T"], n) for e, n in zip(comp.api_endpoints, caps)}
+    p.process("eng", comp, chans)
+    return p, chans
+
+
+def run(tmp_path, items, *args, **kw):
+    p, ch = generate(*args, **kw)
+    unpack, pack = "(v)", "(v)"
+    if ch["i"].item.struct:
+        unpack = p.types.unpack(ch["i"].item, "v")
+    if ch["o"].item.struct:
+        pack = p.types.pack(ch["o"].item, "v")
+    text = p.text() + f"#define FROM(v) {unpack}\n#define TO(v) {pack}\n" + MAIN
+    for name, c in (("IN", ch["i"]), ("OUT", ch["o"])):
+        text = text.replace(f"{name}_p", f"{c.c_name}_p").replace(f"static {name} ", f"static {c.c_name} ")
+    (tmp_path / "m.c").write_text(text)
+    r = subprocess.run(["gcc", "-Wall", "-Werror", "-g", "-fsanitize=undefined,address",
+                        "-fno-sanitize-recover=all", "-I", rt.include_dir(), "m.c",
+                        *map(str, rt.source_files()), "-o", "m", "-lm"],
+                       cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    r = subprocess.run([tmp_path / "m", *map(str, items)], capture_output=True, text=True,
+                       timeout=20, env={"ASAN_OPTIONS": "detect_leaks=0"})
+    assert r.returncode == 0, r.stderr[-3000:]
+    return [int(x) for x in r.stdout.split()]
+
+
+@pytest.mark.parametrize("caps", [(1, 1), (3, 1), (1, 3), (2, 5)])
+def test_waits_at_every_depth(tmp_path, caps):
+    body = """
+    desc_t d; logic [7:0] x, y;
+    i.get(d);
+    x = d.a;
+    if (d.n[0]) o.put(8'd255);
+    else begin
+      while (x != 0) begin
+        for (int k = 0; k < 16; k++) begin
+          if (k >= int'(d.n)) break;
+          if (k == 1) continue;
+          if (k == 5) break;
+          o.put(x + 8'(k));
+        end
+        x--;
+      end
+      i.get(d);
+      o.put(d.a);
+    end"""
+    items = [(3, 4), (77, 0), (9, 1), (2, 8), (5, 5), (0, 2), (44, 0)]
+    want, it = [], iter(items)
+    for a, n in it:
+        if n & 1:
+            want.append(255)
+            continue
+        want += [x + k for x in range(a, 0, -1) for k in range(min(n, 5)) if k != 1]
+        want.append(next(it)[0])
+    got = run(tmp_path, [a << 4 | n for a, n in items], body, ti="desc_t", caps=caps)
+    assert got == want
+
+
+def test_state_and_targets(tmp_path):
+    """Locals keep their value; fields, bits and parts of a value are set,
+    what falls outside is dropped."""
+    body = """
+    desc_t d; logic [15:0] v; logic [7:0] n; logic [15:0] sum;
+    i.get(n);
+    v = 16'hffff; v[n] = 0; o.put(v);
+    v = 0; v[n +: 4] = 4'hf; o.put(v);
+    v = 0; v[7 -: 4] = n[3:0]; o.put(v);
+    i.get(d.a); d.n = 4'(n); d.a[0] = 1; o.put(16'(d));
+    sum += 16'(n); sum <<= 1; o.put(sum);
+    for (int k = 6; k >= 0; k -= 3) o.put(16'(k));
+    for (logic [31:0] k = 1; k <= 32'd2; k++) o.put(16'(k));"""
+    want, total = [], 0
+    for n in (3, 14, 15, 16, 200):
+        a = n ^ 0x5a
+        total = (total + n) * 2 & 0xffff
+        want += [0xffff & ~(1 << n), 0xf << n & 0xffff, (n & 15) << 4,
+                 (a | 1) << 4 | n & 15, total, 6, 3, 0, 1, 2]
+    items = [x for n in (3, 14, 15, 16, 200) for x in (n, n ^ 0x5a)]
+    assert run(tmp_path, items, body, to="logic [15:0]") == want
+
+
+def test_wide_items_are_aligned(tmp_path):
+    body = """
+    wide_t t; logic [99:0] s; logic [7:0] n;
+    i.get(n);
+    s = {s[91:0], n}; t.w = s; t.l = n[0];
+    o.put(t.w[8 +: 8] ^ 8'(t.l));"""
+    assert run(tmp_path, [4, 7, 9, 2], body, extra="logic [2:0] pad;") == [0, 5, 6, 9]
+
+
+def test_locals_in_loops(tmp_path):
+    body = """
+    logic [7:0] n;
+    i.get(n);
+    for (int k = 0; k < 2; k++) o.put(8'(k));
+    for (int k = 5; k < 7; k++) begin
+      logic [7:0] t;
+      if (n[0]) t = n; else t = 1;
+      o.put(t + 8'(k));
+    end"""
+    assert run(tmp_path, [3, 4], body) == [0, 1, 8, 9, 0, 1, 6, 7]
+
+
+@pytest.mark.parametrize("body, line, text", [
+    ("logic [7:0] n;\n i.get(n);\n while (1) n++;", 8, "without a wait"),
+    ("logic [7:0] n;\n i.get(n);\n if (n[0]) begin\n logic [7:0] t;\n o.put(t);\n end",
+     10, "'t' may be read before it has a value"),
+    ("int k; logic [7:0] n;\n k = 9; i.get(n);\n for (int k = 0; k < 2; k++) o.put(n);\n o.put(8'(k));",
+     9, "'k' is declared more than once"),
+    ("logic [7:0] n;\n i.get(n);\n if (n[0]) begin\n int n;\n n = 1;\n end\n o.put(n);",
+     9, "'n' is declared more than once"),
+    ("logic [7:0] n; desc_t d;\n i.get(n);\n d[3:0] = 1;\n o.put(n);", 8, "bits of a struct"),
+    ("logic [7:0] n;\n i.get(n);\n n = f(n);\n o.put(n);", 8, "a call of 'f'"),
+])
+def test_refused_with_position(body, line, text):
+    extra = "  function automatic logic [7:0] f(logic [7:0] a); return a + 1; endfunction"
+    with pytest.raises(ProcError) as e:
+        generate(body, extra=extra)
+    assert text in str(e.value)
+    assert str(e.value).startswith(f"m.sv:{line}:"), str(e.value)
+
+
+def test_channel_without_room_is_refused():
+    with pytest.raises(ProcError, match="holds no item"):
+        generate("logic [7:0] n; i.get(n); o.put(n);", caps=(0, 1))

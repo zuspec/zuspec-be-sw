@@ -207,12 +207,72 @@ def test_locals_in_loops(tmp_path):
     ("logic [7:0] n;\n i.get(n);\n if (n[0]) begin\n int n;\n n = 1;\n end\n o.put(n);",
      9, "'n' is declared more than once"),
     ("logic [7:0] n; desc_t d;\n i.get(n);\n d[3:0] = 1;\n o.put(n);", 8, "bits of a struct"),
-    ("logic [7:0] n;\n i.get(n);\n n = f(n);\n o.put(n);", 8, "a call of 'f'"),
 ])
 def test_refused_with_position(body, line, text):
-    extra = "  function automatic logic [7:0] f(logic [7:0] a); return a + 1; endfunction"
     with pytest.raises(ProcError) as e:
-        generate(body, extra=extra)
+        generate(body)
+    assert text in str(e.value)
+    assert str(e.value).startswith(f"m.sv:{line}:"), str(e.value)
+
+
+FUNCS = """
+  function automatic logic [3:0] ones(logic [7:0] v);
+    logic [3:0] n;
+    n = 0;
+    for (int k = 0; k < 8; k++) if (v[k]) n = n + 1;
+    return n;
+  endfunction
+  function automatic logic [7:0] pick(logic [3:0] v, logic signed [3:0] s);
+    if (v == 15) return 8'hff;
+    else if (s < 0) return ones({4'h0, v}) + 8'd100;
+    return ones({v, v});
+  endfunction
+  function automatic desc_t both(desc_t d);
+    d.a = pick(d.a, d.n);
+    d.n = ones(d.a);
+    return d;
+  endfunction
+"""
+
+
+def test_functions(tmp_path):
+    """Calls in a chain; arguments and results get the width and sign that is
+    declared; a changed argument is the function's own."""
+    body = """
+    desc_t d, e;
+    i.get(d);
+    e = both(d);
+    o.put(e.a);
+    o.put(8'(e.n) + ones(d.a));"""
+
+    def ones(v):
+        return bin(v).count("1")
+
+    items, want = [], []
+    for a in (0x00, 0x37, 0x2f, 0xa1, 0xff):
+        for n in (0, 7, 8, 15):
+            items.append(a << 4 | n)
+            v = a & 15
+            r = 255 if v == 15 else ones(v) + 100 if n > 7 else 2 * ones(v)
+            want += [r, ones(r) + ones(a)]
+    assert run(tmp_path, items, body, "desc_t", extra=FUNCS) == want
+
+
+@pytest.mark.parametrize("func, line, text", [
+    ("if (a > 3) return 1;", 4, "'f' can end without a return"),
+    ("if (a == 0) return 0;\n return f(a - 1);", 6, "'f' calls itself"),
+    ("return a + g(a);", 7, "'f' calls itself"),
+    ("return a + st;", 5, "'st'"),
+    ("logic [7:0] t;\n if (a[0]) t = 1;\n return t;", 7, "'t' may be read before"),
+    ("while (1) a++;\n return a;", 5, "without a wait"),
+])
+def test_functions_refused_with_position(func, line, text):
+    extra = f"""  logic [7:0] st; function automatic logic [7:0] f(logic [7:0] a);
+{func}
+  endfunction
+  function automatic logic [7:0] g(logic [7:0] a); return f(a); endfunction"""
+    with pytest.raises(ProcError) as e:
+        generate("logic [7:0] n; i.get(n); st = f(n); o.put(st);", extra=extra)
     assert text in str(e.value)
     assert str(e.value).startswith(f"m.sv:{line}:"), str(e.value)
 

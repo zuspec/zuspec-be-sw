@@ -13,7 +13,7 @@ from typing import Tuple
 import zuspec.ir.core as ir
 
 from .types import ProcError, Ty, const, cut, mask, word
-from .widths import IF_EXP, SHIFT, Scope, constant_type, pair, selfdet
+from .widths import IF_EXP, SHIFT, Scope, array_of, constant_type, pair, selfdet
 
 #: Functions the expressions call; once in each C file, before them.
 PRELUDE = """\
@@ -150,7 +150,7 @@ class ExprEmitter:
                     f" : {self._branch(e.orelse, e.body, W, S)})")
         if isinstance(e, ir.ExprPartSelect):
             return f"(({w}){self._select(e.value, e.base, e.width)})"
-        if isinstance(e, ir.ExprSubscript):
+        if isinstance(e, ir.ExprSubscript) and array_of(e, self.scope) is None:
             return f"(({w}){self._select(e.value, e.slice, 1)})"
         return self.extend(self._leaf(e, t), t, W, S)
 
@@ -217,11 +217,34 @@ class ExprEmitter:
         # or more cannot tell from a large position: read it as signed.
         return "(int64_t)" + self.extend(n, Ty(tn.width, tn.signed or tn.width >= 32), 64, True)
 
+    def index(self, e: ir.Expr, count: int) -> Tuple[str, bool]:
+        """The index ``e`` into ``count`` elements as an unsigned number, and
+        whether it is always inside. A negative one is far outside."""
+        n, t = self.own(e)
+        if isinstance(e, ir.ExprConstant):
+            return n, 0 <= int(e.value) < count
+        if t.width > 64:
+            raise ProcError(f"an index of {t.width} bits is not supported")
+        if not t.signed and 1 << t.width <= count:
+            return n, True
+        return "(uint64_t)" + self.extend(n, t, 64, t.signed), False
+
+    def _element(self, e: ir.ExprSubscript, t: Ty) -> str:
+        """An element of an array; outside the array it is 0, as in SystemVerilog."""
+        ty, a = array_of(e, self.scope)
+        n, inside = self.index(e.slice, ty.count)
+        if inside:
+            return f"{a}[{n}]"
+        zero = f"({self.types.store(t)}){{0}}" if t.struct else "0"
+        return f"({n} < {ty.count}u ? {a}[{n}] : {zero})"
+
     def _leaf(self, e: ir.Expr, t: Ty) -> str:
         """An expression that nothing around it widens: its value, masked to
         the width of its own type ``t``."""
         if isinstance(e, ir.ExprRefLocal):
             return self.scope.lookup(e.name)[1]
+        if isinstance(e, ir.ExprSubscript):
+            return self._element(e, t)
         if isinstance(e, ir.ExprAttribute):
             tb = selfdet(e.value, self.scope)
             return f"{self._struct(e.value, tb)}.{self._field(tb, e.attr).c_name}"

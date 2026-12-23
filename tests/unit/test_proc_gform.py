@@ -108,6 +108,11 @@ module top (input bit clk, input bit rst, input bit i_valid, input bit [11:0] i_
 endmodule
 """
 
+#: The same with a small memory: read (also outside it), written whole and in part.
+ARRAY = DESIGN.replace("@B@", "1").replace("bit [7:0] sum;", "bit [7:0] mem [6]; bit [7:0] sum;").replace(
+    "sum <= sum + m.item.a;", "sum <= sum + m.item.a + mem[m.item.n[2:0]];\n"
+    "        mem[m.item.n[1:0]] <= m.item.a; mem[4][6:3] <= cnt; mem[cnt[1:0]][0] <= sum[7];")
+
 #: The same stimulus for both: a valid stays up until it is taken.
 DRIVE = """
 #include <stdio.h>
@@ -180,11 +185,11 @@ def run_c(d, src, edit=lambda t: t):
     return r.stdout.splitlines(), r.stderr
 
 
-@pytest.fixture(scope="module", params=[1, 2, 4])
+@pytest.fixture(scope="module", params=[1, 2, 4, "array"])
 def rtl(request, tmp_path_factory):
     if not shutil.which("verilator"):
         pytest.skip("no verilator")
-    d, src = tmp_path_factory.mktemp("g"), DESIGN.replace("@B@", str(request.param))
+    d, src = tmp_path_factory.mktemp("g"), ARRAY if request.param == "array" else DESIGN.replace("@B@", str(request.param))
     (d / "m.sv").write_text(RV_IF + src)
     show = """
         t.clk = 0; t.rst = rst; t.i_valid = valid; t.i_data = data; t.o_ready = ready; t.eval();
@@ -245,6 +250,17 @@ def test_refused_with_position(old, new, text):
     line = (RV_IF + src).splitlines()[e.value.loc.line - 1]
     # The reset has the position of its always_ff.
     assert new in line or "reset" in text and "always_ff" in line
+
+
+@pytest.mark.parametrize("old, new, text", [
+    ("mem[m.item.n[1:0]] <= m.item.a", "mem[m.item.n] <= m.item.a", "can be outside its 6 elements"),
+    ("+ sum + 8'(age)", "+ mem[0] + 8'(age)", "is read after an action that writes it"),
+])
+def test_arrays_refused(old, new, text):
+    assert ARRAY.count(old) == 1
+    with pytest.raises(ProcError, match=re.escape(text)) as e:
+        generate(ARRAY.replace(old, new))
+    assert e.value.loc is not None
 
 
 def test_reset_may_read_before_it_writes():

@@ -65,6 +65,17 @@ def pair(a: ir.Expr, b: ir.Expr, scope: Scope) -> Tuple[Ty, Ty]:
     return ta, ta if isinstance(b, ir.ExprStructLiteral) else selfdet(b, scope)
 
 
+def array_of(e: ir.ExprSubscript, scope: Scope):
+    """The type and the C text of the array that ``e`` takes an element of, or
+    None if ``e`` takes a bit."""
+    known = scope.lookup(e.value.name) if isinstance(e.value, ir.ExprRefLocal) else None
+    if known is None or not known[0].count:
+        return None
+    if isinstance(e.slice, ir.ExprSlice):
+        raise ProcError(f"a slice of array '{e.value.name}' is not supported")
+    return known
+
+
 def constant_type(e: ir.ExprConstant) -> Ty:
     if not isinstance(e.value, int):
         raise ProcError(f"constant {e.value!r} is not an integer")
@@ -83,6 +94,8 @@ def _selfdet(e: ir.Expr, scope: Scope) -> Ty:
         known = scope.lookup(e.name)
         if known is None:
             raise ProcError(f"unknown name '{e.name}'")
+        if known[0].count:
+            raise ProcError(f"array '{e.name}' is used as a whole: only an element of it can be")
         return known[0]
     if isinstance(e, ir.ExprAttribute):
         base = selfdet(e.value, scope)
@@ -119,6 +132,10 @@ def _selfdet(e: ir.Expr, scope: Scope) -> Ty:
     if isinstance(e, ir.ExprReplicate):
         return Ty(e.count * selfdet(e.value, scope).width)
     if isinstance(e, ir.ExprSubscript):
+        a = array_of(e, scope)
+        if a is not None:
+            selfdet(e.slice, scope)
+            return a[0].element
         selfdet(e.value, scope)
         if isinstance(e.slice, ir.ExprSlice):
             raise ProcError("a slice is not supported: expected a part select")

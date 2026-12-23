@@ -213,6 +213,9 @@ class _Module(StmtEmitter):
         if reg is None or found is not reg:         # not a register, or hidden by a local
             return found
         if not self._target and name in self.written:
+            if reg[0].count:
+                raise ProcError(f"array '{name}' is read after an action that writes it: put the "
+                                "action that reads it first (in one clock both see the old value)")
             c = self.copies.setdefault(name, "o_" + reg[1][len("s->"):])
             return reg[0], c
         return found
@@ -291,6 +294,14 @@ class _Module(StmtEmitter):
         before, self._target = self._target, True
         try:
             return super()._path(e)
+        finally:
+            self._target = before
+
+    def index(self, e, count):
+        # Read, not written: a register in it has its value from before the edge.
+        before, self._target = self._target, False
+        try:
+            return super().index(e, count)
         finally:
             self._target = before
 
@@ -472,7 +483,7 @@ class GformProgram:
         store = self.types.store
         self._texts[name] = functions.text() + "\n" + _MODULE.format(
             name=name, init="\n".join(init), reset="\n".join(reset), body="\n".join(m.lines),
-            state="\n".join(f"    {store(t)} {c};" for t, c in m.state) or "    uint8_t none;",
+            state="\n".join(f"    {self.types.declare(t, c)};" for t, c in m.state) or "    uint8_t none;",
             params=", ".join([f"{name}_t *s", *(f"{ch.c_name} *p_{c_ident(p)}"
                                                 for p, (_, ch) in ports.items())]),
             locals="\n".join([*m.copy_lines(), *(f"    {d}" for d in m.declarations(" = {0}"))]))
@@ -588,7 +599,7 @@ class GformProgram:
         pad = lambda lines, k: "\n".join(" " * k + x for x in lines)
         self._texts[name] = functions.text() + "\n" + _RUN_MODULE.format(
             name=name, clocks=RUN_CLOCKS, init="\n".join(init), reset="\n".join(reset),
-            state="\n".join(f"    {store(t)} {c};" for t, c in m.state) or "    uint8_t none;",
+            state="\n".join(f"    {self.types.declare(t, c)};" for t, c in m.state) or "    uint8_t none;",
             params=", ".join([f"{name}_t *sp", *(f"{ch.c_name} *c_{c_ident(p)}"
                                                  for p, (_, ch) in ports.items())]),
             ports=pad(at, 4), alone=pad(alone, 8), commit=pad(commit, 4),

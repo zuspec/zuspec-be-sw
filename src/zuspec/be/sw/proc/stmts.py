@@ -13,7 +13,7 @@ import zuspec.ir.core as ir
 
 from .expr import ExprEmitter
 from .types import ProcError, Ty, TypeTable, c_ident, const, mask, word
-from .widths import Scope
+from .widths import Scope, array_of
 
 _AUG = {ir.AugOp.Add: ir.BinOp.Add, ir.AugOp.Sub: ir.BinOp.Sub, ir.AugOp.Mult: ir.BinOp.Mult,
         ir.AugOp.Div: ir.BinOp.Div, ir.AugOp.Mod: ir.BinOp.Mod,
@@ -196,7 +196,7 @@ class StmtEmitter(Scope):
     def declarations(self, init: str = "") -> List[str]:
         """The locals, for a function (with ``init``) or a frame."""
         p = self.prefix if init else ""
-        return [f"{self.types.store(t)} {p}{c}{init};" for t, c in self.locals]
+        return [f"{self.types.declare(t, p + c)}{init};" for t, c in self.locals]
 
     # ---- statements
 
@@ -231,7 +231,9 @@ class StmtEmitter(Scope):
 
     def _decl(self, s: ir.StmtAnnAssign, rest, top: bool) -> None:
         name = s.target.name
-        ty = self.types.ty(s.ir_type, name)
+        ty = self.types.variable(s.ir_type, name)
+        if ty.count and (not top or s.value is not None):
+            raise ProcError(f"array '{name}': only a register without an initial value is supported")
         # The blocks are gone, so where this local ends is not known, except
         # for a loop variable declared in its loop.
         self._shadows = any(name in d for d in self._names)
@@ -348,7 +350,16 @@ class StmtEmitter(Scope):
             known = self.lookup(e.name)
             if known is None:
                 raise ProcError(f"unknown name '{e.name}'", e.loc)
+            if known[0].count:
+                raise ProcError(f"an assignment to the whole array '{e.name}'", e.loc)
             return known
+        if isinstance(e, ir.ExprSubscript) and array_of(e, self) is not None:
+            t, c = array_of(e, self)
+            n, inside = self.index(e.slice, t.count)
+            if not inside:
+                raise ProcError(f"an assignment to '{e.value.name}' whose index can be outside "
+                                f"its {t.count} elements: cast it to a narrower width", e.loc)
+            return t.element, f"{c}[{n}]"
         if isinstance(e, ir.ExprAttribute):
             t, c = self._path(e.value)
             f = self.types.structs[t.struct].field(e.attr) if t.struct else None
@@ -357,8 +368,13 @@ class StmtEmitter(Scope):
             return f.ty, f"{c}.{f.c_name}"
         raise ProcError(f"an assignment to {type(e).__name__} is not supported here", e.loc)
 
+    def index(self, e: ir.Expr, count: int) -> Tuple[str, bool]:
+        """The index of a written element (see ``ExprEmitter.index``)."""
+        return self.em.index(e, count)
+
     def assign(self, to: ir.Expr, value: ir.Expr) -> None:
-        if not isinstance(to, SELECTS):
+        if not isinstance(to, SELECTS) or (isinstance(to, ir.ExprSubscript)
+                                           and array_of(to, self) is not None):
             t, c = self._path(to)
             self.out(f"{c} = {self.em.assign(value, t)};")
             return

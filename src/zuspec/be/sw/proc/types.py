@@ -42,10 +42,16 @@ class ProcError(Exception):
 @dc.dataclass(frozen=True)
 class Ty:
     """The type of a value: its width and sign, and for a packed struct its
-    name in the :class:`TypeTable`."""
+    name in the :class:`TypeTable`. With ``count`` it is that of an array of
+    ``count`` such elements, which is not a value: only an element of it is."""
     width: int
     signed: bool = False
     struct: Optional[str] = None
+    count: int = 0
+
+    @property
+    def element(self) -> "Ty":
+        return Ty(self.width, self.signed, self.struct)
 
 
 BIT = Ty(1)
@@ -153,6 +159,14 @@ class TypeTable:
             return self._int(t.bits, t.signed)
         raise ProcError(f"type {type(t).__name__} is not supported")
 
+    def variable(self, t: ir.DataType, hint: str = "anon") -> Ty:
+        """The type of a variable: a type as for :meth:`ty`, or an array of one."""
+        if not isinstance(t, ir.DataTypeArray):
+            return self.ty(t, hint)
+        if t.size < 1:
+            raise ProcError(f"array '{hint}' has no fixed size")
+        return dc.replace(self.ty(t.element_type, hint), count=t.size)
+
     @staticmethod
     def _int(width: int, signed: bool) -> Ty:
         if width < 1:
@@ -192,6 +206,10 @@ class TypeTable:
     def store(self, ty: Ty) -> str:
         """The C type of a variable of type ``ty``."""
         return self.structs[ty.struct].c_name if ty.struct else store(ty.width)
+
+    def declare(self, ty: Ty, name: str) -> str:
+        """The C declaration of the variable ``name``, without the semicolon."""
+        return f"{self.store(ty)} {name}" + (f"[{ty.count}]" if ty.count else "")
 
     def pack(self, ty: Ty, text: str) -> str:
         """The packed value of the C struct ``text``."""

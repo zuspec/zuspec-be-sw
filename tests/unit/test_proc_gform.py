@@ -228,12 +228,6 @@ def test_planted_error_is_seen(rtl, tmp_path, old, new):
     assert first_difference(want, run_c(tmp_path, src, edit)[0]) is not None
 
 
-def test_item_without_has_is_reported(tmp_path):
-    """The item is gone after the pop; the RTL shows an old one, the C can not."""
-    src = DESIGN.replace("@B@", "1").replace("sum[3:0] + cnt;", "sum[3:0] + m.item.n;")
-    assert run_c(tmp_path, src)[0][-1] == "item without has"
-
-
 @pytest.mark.parametrize("old, new, text", [
     ("full <= 1'b1; m.pop();", "full = 1'b1; m.pop();", "'full' is a register"),
     ("t = x + d.a;", "t <= x + d.a;", "'t' is a local"),

@@ -14,8 +14,11 @@ from the put to the get buffer (one handshake at the pins of the RTL), and is
 popped; ``put``, ``mv`` and ``get`` count these, and the item stays in place.
 At an end that is at the pins, who drives the pins calls ``load`` and ``pop``.
 
-``ZSP_GFORM_CHECK(condition, text)`` sees whether a load has room and a pop has
-an item; it is empty unless defined before the text.
+A module must look at ``item`` only when ``has`` is true, load only when there
+is ``room`` and pop only when there is an item. Without an item the RTL shows
+what its buffer last held, and the C shows something else: the two differ.
+``ZSP_GFORM_CHECK(condition, text)`` sees a break of these rules when it runs; it
+is empty unless defined before the text, so define it in every comparison.
 """
 import dataclasses as dc
 from typing import Dict, List, Mapping, Sequence, Set, Tuple
@@ -44,7 +47,10 @@ typedef struct {{
 }} {name};
 static inline int {name}_room(const {name} *c) {{ return {room}; }}
 static inline int {name}_has(const {name} *c) {{ return {has}; }}
-static inline const {item} *{name}_item(const {name} *c) {{ return &c->q[c->get & {mask}]; }}
+static inline const {item} *{name}_item(const {name} *c) {{
+    ZSP_GFORM_CHECK({name}_has(c), "item without has");
+    return &c->q[c->get & {mask}];
+}}
 static inline void {name}_load({name} *c, {item} v) {{
     ZSP_GFORM_CHECK({name}_room(c), "load without room");
     c->q[c->put & {mask}] = v; c->load = 1; c->busy = 1;

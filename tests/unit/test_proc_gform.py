@@ -77,13 +77,13 @@ module first (input logic clk, input logic rst, rv_if.cons i, rv_if.prod m);
 endmodule
 module second (input logic clk, input logic rst, rv_if.cons m, rv_if.prod o);
   import tp::*;
-  bit [7:0] sum; bit [2:0] age; bit full;
-  wire [3:0] low = sum[3:0] + m.item.n;           // no carry
+  bit [7:0] sum; bit [3:0] cnt; bit [2:0] age; bit full;
+  wire [3:0] low = sum[3:0] + cnt;                // no carry
   always_ff @(posedge clk)
     if (rst) begin full <= 1'b0; sum <= 8'd3; age <= 3'd0; end
     else begin
       if (m.has && !full) begin : take
-        sum <= sum + m.item.a; full <= 1'b1; m.pop();
+        sum <= sum + m.item.a; cnt <= m.item.n; full <= 1'b1; m.pop();
         for (int k = 0; k < 3; k++) if (age[k]) age[k] <= age[0];
       end
       if (age != 0 && !full) begin : tick        // may fire with take
@@ -160,7 +160,7 @@ def run_c(d, src, edit=lambda t: t):
     show = f"""
         int i_ready = {i}_room(&t.c_i), i_has = {i}_has(&t.c_i), m_has = {m}_has(&t.c_m);
         int m_room = {m}_room(&t.c_m), o_room = {o}_room(&t.c_o), o_valid = {o}_has(&t.c_o);
-        int o_data = *{o}_item(&t.c_o); {PRINT}"""
+        int o_data = o_valid ? *{o}_item(&t.c_o) : 0; {PRINT}"""
     edge = f"""
         if (rst) {{ pair_reset(&t); more = 1; continue; }}
         if (i_ready && VALID) {{ {i}_load(&t.c_i, {p.types.unpack(ct['i'].item, 'data')}); more = 1; }}
@@ -215,11 +215,10 @@ def test_same_as_verilator_in_every_clock(rtl, tmp_path):
     (r"const (\w+) o_(\w+) = s->\2;", r"const \1 o_\2 = s->\2; (void)o_\2;\n#define o_\2 s->\2"),
     (r"if \(r & 1\) t->awake_s = 1;", ""),      # not woken by an item
     (r"if \(r & 2\) t->awake_f = 1;", ""),      # not woken by room
-    (r"= c->load = 1; c->busy = 1;", None),
+    # an item reaches the get buffer in the clock it is loaded
+    (r"uint32_t move = c->put != c->mv", "uint32_t move = c->put + c->load != c->mv"),
 ])
 def test_planted_error_is_seen(rtl, tmp_path, old, new):
-    if new is None:
-        old, new = r"uint32_t move = c->put != c->mv", "uint32_t move = c->put + c->load != c->mv"
     src, want = rtl
 
     def edit(t):
@@ -229,19 +228,28 @@ def test_planted_error_is_seen(rtl, tmp_path, old, new):
     assert first_difference(want, run_c(tmp_path, src, edit)[0]) is not None
 
 
+def test_item_without_has_is_reported(tmp_path):
+    """The item is gone after the pop; the RTL shows an old one, the C can not."""
+    src = DESIGN.replace("@B@", "1").replace("sum[3:0] + cnt;", "sum[3:0] + m.item.n;")
+    assert run_c(tmp_path, src)[0][-1] == "item without has"
+
+
 @pytest.mark.parametrize("old, new, text", [
     ("full <= 1'b1; m.pop();", "full = 1'b1; m.pop();", "'full' is a register"),
     ("t = x + d.a;", "t <= x + d.a;", "'t' is a local"),
-    ("run <= 1'b0; left <= 4'd0;", "run <= 1'b0; left <= left;", None),
+    ("run <= 1'b0; left <= 4'd0;", "left <= 4'd0; run <= left[0];", "the reset reads what it writes"),
 ])
 def test_refused_with_position(old, new, text):
-    src = DESIGN.replace("@B@", "1").replace(old, new)
-    if text is None:
-        generate(src)                           # a reset that reads a register before it writes it
-        return
-    try:
+    src = DESIGN.replace("@B@", "1")
+    assert src.count(old) == 1
+    src = src.replace(old, new)
+    with pytest.raises(ProcError, match=re.escape(text)) as e:
         generate(src)
-    except (ProcError, AssertionError) as e:    # the front end may refuse it first
-        assert text in str(e) or isinstance(e, AssertionError)
-        return
-    raise AssertionError("not refused")
+    assert e.value.loc is not None
+    line = (RV_IF + src).splitlines()[e.value.loc.line - 1]
+    # The reset has the position of its always_ff.
+    assert new in line or "reset" in text and "always_ff" in line
+
+
+def test_reset_may_read_before_it_writes():
+    generate(DESIGN.replace("@B@", "1").replace("run <= 1'b0; left <= 4'd0;", "run <= 1'b0; left <= left;"))

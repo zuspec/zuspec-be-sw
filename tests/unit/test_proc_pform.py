@@ -193,7 +193,7 @@ def runs_model(items):
     return out
 
 
-@pytest.mark.parametrize("caps", [(1, 1), (2, 3), (2, 4), (3, 5), (7, 4), (64, 64)])
+@pytest.mark.parametrize("caps", [(1, 1), (3, 8), (4, 7), (4, 8), (5, 9), (64, 64)])
 def test_runs(tmp_path, caps):
     """A loop with a break, a continue, gets and puts that not every round
     does, and a loop in it: the same for each number of places."""
@@ -211,7 +211,7 @@ def test_runs(tmp_path, caps):
             items.pop()
     assert len(want) > 100
     p, _ = generate(RUNS, ti="desc_t", caps=caps)
-    assert [bool(l.why) for l in p.loops] == [caps[0] < 2 or caps[1] < 4]
+    assert [bool(l.why) for l in p.loops] == [caps[0] < 4 or caps[1] < 8]
     assert ("eng_run0" in p.text()) == (not p.loops[0].why)
     assert run(tmp_path, [a << 4 | n for a, n in items], RUNS, ti="desc_t", caps=caps) == want
 

@@ -283,12 +283,13 @@ class _Process(StmtEmitter):
         if not waits(s.body) or any(True for _ in _innermost(s.body)):
             return None
         uses = _uses(s.body)
-        small = [p for p, n in uses.items() if p in self.ports and self.ports[p][1].capacity < 2 * n]
+        # With room for 2 or 3 rounds a run costs more than it saves (measured).
+        small = [p for p, n in uses.items() if p in self.ports and self.ports[p][1].capacity < 4 * n]
         why = None
         if isinstance(s, ir.StmtFor):
             why = "it is a for loop, only while loops become runs"
         elif small:
-            why = ", ".join(f"the channel at '{p}' has no room for two rounds" for p in small)
+            why = ", ".join(f"the channel at '{p}' has no room for four rounds" for p in small)
         self.loops.append(Loop(self.name, s.loc, why))
         if why:
             return None

@@ -1,0 +1,247 @@
+"""G-form modules as C: two small modules with a channel between them, read by
+zuspec-fe-sv and compared with Verilator in every clock."""
+import re
+import shutil
+import subprocess
+
+import pytest
+
+pyslang = pytest.importorskip("pyslang")
+pytest.importorskip("zuspec.fe.sv")
+from zuspec.be.sw.proc import GformProgram, ProcError
+from zuspec.fe.sv.channel_mapper import ChannelMapper
+from zuspec.fe.sv.config import SVToZuspecConfig
+from zuspec.fe.sv.error import ErrorReporter
+from zuspec.fe.sv.module_mapper import ModuleMapper
+from zuspec.fe.sv.type_mapper import TypeMapper
+
+RV_IF = """
+interface rv_if #(type T = logic, int unsigned BUF = 1, bit PUT_TASK = 1, bit GET_TASK = 1)
+    (input logic clk, input logic rst);
+  localparam int CW = $clog2(BUF) + 1;
+  typedef bit [CW-1:0] cnt_t;
+  bit valid, ready; T data;
+  wire xfer = valid && ready && !rst;
+  T pmem [BUF]; T cmem [BUF];
+  cnt_t pwr, prd, cwr, crd;
+  wire room = cnt_t'(pwr - prd) < BUF;
+  wire has = cwr != crd;
+  T item;
+  assign item = cmem[crd % BUF];
+  function automatic void load(input T d); pmem[pwr % BUF] <= d; pwr <= pwr + cnt_t'(1); endfunction
+  function automatic void pop(); crd <= crd + cnt_t'(1); endfunction
+  if (PUT_TASK) begin
+    assign valid = pwr != prd;
+    assign data = pmem[prd % BUF];
+    always_ff @(posedge clk) if (rst) prd <= pwr; else if (xfer) prd <= prd + cnt_t'(1);
+  end
+  if (GET_TASK) begin
+    assign ready = cnt_t'(cwr - crd) < BUF;
+    always_ff @(posedge clk) if (rst) cwr <= crd; else if (xfer) begin
+      cmem[cwr % BUF] <= data; cwr <= cwr + cnt_t'(1); end
+  end
+  modport prod (output valid, data, input ready, room, import load);
+  modport cons (input valid, data, output ready, input has, item, import pop);
+endinterface
+package tp;
+  typedef struct packed { logic [7:0] a; logic [3:0] n; } desc_t;
+endpackage
+"""
+
+DESIGN = """
+module first (input logic clk, input logic rst, rv_if.cons i, rv_if.prod m);
+  import tp::*;
+  bit run; bit [3:0] left; bit [7:0] x, y; desc_t d;
+  function automatic bit [7:0] twist(bit [7:0] v); return {v[6:0], v[7]} ^ 8'h1d; endfunction
+  always_ff @(posedge clk)
+    if (rst) begin run <= 1'b0; left <= 4'd0; end
+    else begin
+      if (i.has && !run) begin : start
+        d <= i.item; left <= i.item.n; run <= 1'b1;
+        x <= i.item.a; y <= x;                    // y: x of before
+      end
+      if (run && left != 0 && m.room) begin : beat
+        bit [7:0] t;
+        t = x + d.a;
+        x <= y; y <= x;                           // a swap
+        left <= left - 1;
+        d.n <= d.n + 1;
+        if (left[0]) x[3:0] <= t[7:4];            // over the swap, in part
+        else if (y[1]) y <= twist(t);
+        m.load('{a: x ^ t, n: d.n});              // all as before the edge
+      end
+      if (run && left == 0) begin : finish
+        run <= 1'b0; i.pop();
+      end
+    end
+endmodule
+module second (input logic clk, input logic rst, rv_if.cons m, rv_if.prod o);
+  import tp::*;
+  bit [7:0] sum; bit [2:0] age; bit full;
+  wire [3:0] low = sum[3:0] + m.item.n;           // no carry
+  always_ff @(posedge clk)
+    if (rst) begin full <= 1'b0; sum <= 8'd3; age <= 3'd0; end
+    else begin
+      if (m.has && !full) begin : take
+        sum <= sum + m.item.a; full <= 1'b1; m.pop();
+        for (int k = 0; k < 3; k++) if (age[k]) age[k] <= age[0];
+      end
+      if (age != 0 && !full) begin : tick        // may fire with take
+        age <= age - 1;
+      end
+      if (full && o.room) begin : give
+        o.load({4'd0, low} + sum + 8'(age)); full <= 1'b0; age <= sum[2:0];
+      end
+    end
+endmodule
+module top (input bit clk, input bit rst, input bit i_valid, input bit [11:0] i_data, output bit i_ready,
+            output bit o_valid, output bit [7:0] o_data, input bit o_ready, output bit [3:0] seen);
+  import tp::*;
+  rv_if #(.T(desc_t), .BUF(@B@), .PUT_TASK(0)) i (.*);
+  rv_if #(.T(desc_t), .BUF(@B@)) m (.*);
+  rv_if #(.T(bit [7:0]), .BUF(@B@), .GET_TASK(0)) o (.*);
+  assign i.valid = i_valid; assign i.data = i_data; assign i_ready = i.ready;
+  assign o_valid = o.valid; assign o_data = o.data; assign o.ready = o_ready;
+  assign seen = {i.has, m.has, m.room, o.room};
+  first f (.clk, .rst, .i(i), .m(m));
+  second s (.clk, .rst, .m(m), .o(o));
+endmodule
+"""
+
+#: The same stimulus for both: a valid stays up until it is taken.
+DRIVE = """
+#include <stdio.h>
+#include <stdlib.h>
+static uint32_t rnd_ = 1;
+static uint32_t rnd(void) { rnd_ ^= rnd_ << 13; rnd_ ^= rnd_ >> 17; rnd_ ^= rnd_ << 5; return rnd_ >> 4; }
+int main(void) {
+    int valid = 0, ready, rst; uint32_t data = 0, n;
+    INIT
+    for (n = 0; n < 20000; n++) {
+        uint32_t busy = n / 500 % 4 + 1;        /* 1: always, 4: seldom */
+        if (!valid && rnd() % busy == 0) { valid = 1; data = rnd() & 0xfff; }
+        ready = rnd() % (5 - busy) == 0; rst = n < 2 || n % 3000 > 2997;
+        if (rst) valid = 0;
+        SHOW
+        valid = valid && !i_ready;
+        EDGE
+    }
+    return 0; }
+"""
+PRINT = """printf("%d %d%d%d%d %d %d\\n", i_ready, i_has, m_has, m_room, o_room, o_valid, o_valid ? o_data : 0);"""
+
+
+def generate(src, edit=lambda t: t):
+    c = pyslang.ast.Compilation()
+    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(RV_IF + src, pyslang.SourceManager(), "m.sv"))
+    errors = [d for d in c.getAllDiagnostics() if d.isError()]
+    assert not errors, [str(d.code) for d in errors]
+    top = next(t for t in c.getRoot().topInstances if t.name == "top")
+    types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
+    cm = ChannelMapper(types.map_type)
+    chans = cm.map(top)
+    assert chans is not None, [str(e) for e in cm.reporter.errors]
+    comps = {}
+    for m in top.body:
+        if m.kind == pyslang.ast.SymbolKind.Instance and m.name in ("f", "s"):
+            mm = ModuleMapper(types.map_type)
+            comps[m.name] = mm.map(m)
+            assert comps[m.name] is not None, [str(e) for e in mm.reporter.errors]
+    p = GformProgram(types.types)
+    p.cluster("pair", comps, chans)
+    ct = {ch.name: p.channel(ch) for ch in chans}
+    return p, ct
+
+
+def run_c(d, src, edit=lambda t: t):
+    p, ct = generate(src)
+    i, m, o = (ct[n].c_name for n in "imo")
+    text = edit(p.text())
+    show = f"""
+        int i_ready = {i}_room(&t.c_i), i_has = {i}_has(&t.c_i), m_has = {m}_has(&t.c_m);
+        int m_room = {m}_room(&t.c_m), o_room = {o}_room(&t.c_o), o_valid = {o}_has(&t.c_o);
+        int o_data = *{o}_item(&t.c_o); {PRINT}"""
+    edge = f"""
+        if (rst) {{ pair_reset(&t); more = 1; continue; }}
+        if (i_ready && VALID) {{ {i}_load(&t.c_i, {p.types.unpack(ct['i'].item, 'data')}); more = 1; }}
+        if (o_valid && ready) {{ {o}_pop(&t.c_o); more = 1; }}
+        if (more) more = pair_edge(&t); else slept++;"""
+    main = DRIVE.replace("INIT", "static pair_t t; int more = 1, slept = 0; pair_init(&t);") \
+        .replace("SHOW", show + " int offered = valid;").replace("EDGE", edge.replace("VALID", "offered")) \
+        .replace("return 0; }", 'fprintf(stderr, "%d", slept); return 0; }')
+    (d / "m.c").write_text('#include <stdio.h>\n#include <stdlib.h>\n#define ZSP_GFORM_CHECK(c, t) '
+                           "do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + text + main)
+    r = subprocess.run(["gcc", "-Wall", "-Werror", "-Wno-unused-function", "-g", "-fsanitize=undefined,address",
+                        "-fno-sanitize-recover=all", "m.c", "-o", "m"], cwd=d, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    r = subprocess.run([d / "m"], capture_output=True, text=True, timeout=20)
+    return r.stdout.splitlines(), r.stderr
+
+
+@pytest.fixture(scope="module", params=[1, 2, 4])
+def rtl(request, tmp_path_factory):
+    if not shutil.which("verilator"):
+        pytest.skip("no verilator")
+    d, src = tmp_path_factory.mktemp("g"), DESIGN.replace("@B@", str(request.param))
+    (d / "m.sv").write_text(RV_IF + src)
+    show = """
+        t.clk = 0; t.rst = rst; t.i_valid = valid; t.i_data = data; t.o_ready = ready; t.eval();
+        int i_ready = t.i_ready, i_has = t.seen >> 3 & 1, m_has = t.seen >> 2 & 1, m_room = t.seen >> 1 & 1;
+        int o_room = t.seen & 1, o_valid = t.o_valid, o_data = t.o_data; """ + PRINT
+    (d / "main.cpp").write_text('#include "Vtop.h"\n' + DRIVE.replace("INIT", "static Vtop t;")
+                                .replace("SHOW", show).replace("EDGE", "t.clk = 1; t.eval();"))
+    r = subprocess.run(["verilator", "--cc", "--exe", "--build", "-j", "2", "-Wno-fatal", "-Wno-lint", "-Wno-style",
+                        "-CFLAGS", "-O0", "--top-module", "top", "m.sv", "main.cpp"],
+                       cwd=d, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    return src, subprocess.run([d / "obj_dir" / "Vtop"], capture_output=True, text=True,
+                               check=True).stdout.splitlines()
+
+
+def first_difference(a, b):
+    return next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), None if len(a) == len(b) else -1)
+
+
+def test_same_as_verilator_in_every_clock(rtl, tmp_path):
+    src, want = rtl
+    got, slept = run_c(tmp_path, src)
+    n = first_difference(want, got)
+    assert n is None, (n, want[n], got[n])
+    assert len(want) == 20000 and len(set(want)) > 200
+    assert int(slept) > 100                     # clocks nobody looked at
+
+
+@pytest.mark.parametrize("old, new", [
+    (r"const (\w+) o_(\w+) = s->\2;", r"const \1 o_\2 = s->\2; (void)o_\2;\n#define o_\2 s->\2"),
+    (r"if \(r & 1\) t->awake_s = 1;", ""),      # not woken by an item
+    (r"if \(r & 2\) t->awake_f = 1;", ""),      # not woken by room
+    (r"= c->load = 1; c->busy = 1;", None),
+])
+def test_planted_error_is_seen(rtl, tmp_path, old, new):
+    if new is None:
+        old, new = r"uint32_t move = c->put != c->mv", "uint32_t move = c->put + c->load != c->mv"
+    src, want = rtl
+
+    def edit(t):
+        t2, n = re.subn(old, new, t)
+        assert n
+        return t2
+    assert first_difference(want, run_c(tmp_path, src, edit)[0]) is not None
+
+
+@pytest.mark.parametrize("old, new, text", [
+    ("full <= 1'b1; m.pop();", "full = 1'b1; m.pop();", "'full' is a register"),
+    ("t = x + d.a;", "t <= x + d.a;", "'t' is a local"),
+    ("run <= 1'b0; left <= 4'd0;", "run <= 1'b0; left <= left;", None),
+])
+def test_refused_with_position(old, new, text):
+    src = DESIGN.replace("@B@", "1").replace(old, new)
+    if text is None:
+        generate(src)                           # a reset that reads a register before it writes it
+        return
+    try:
+        generate(src)
+    except (ProcError, AssertionError) as e:    # the front end may refuse it first
+        assert text in str(e) or isinstance(e, AssertionError)
+        return
+    raise AssertionError("not refused")

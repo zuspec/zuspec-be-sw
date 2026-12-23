@@ -5,14 +5,16 @@
 - :mod:`.expr`: expressions as C text
 - :mod:`.stmts`: statements and functions
 - :mod:`.pform`: processes that wait in ``get`` and ``put``, and their channels
+- :mod:`.gform`: modules of guarded actions, clock by clock, and their channels
 
 What cannot be translated is refused with a :class:`ProcError` that names the
 source line; nothing is left out of the C silently.
 """
 from .expr import PRELUDE, ExprEmitter
+from .gform import GChannel, GformProgram
 from .pform import Channel, PformProgram
 from .types import ProcError, Ty, TypeTable
 from .widths import Scope, selfdet
 
-__all__ = ["Channel", "ExprEmitter", "PRELUDE", "PformProgram", "ProcError",
+__all__ = ["Channel", "ExprEmitter", "GChannel", "GformProgram", "PRELUDE", "PformProgram", "ProcError",
            "Scope", "Ty", "TypeTable", "selfdet"]

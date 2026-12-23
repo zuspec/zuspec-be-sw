@@ -7,12 +7,16 @@ assigned to or combined with widens it.
 from typing import Optional, Tuple
 
 import zuspec.ir.core as ir
+from zuspec.ir.core.expr import ExprIfExp
 
 from .types import BIT, ProcError, Ty, TypeTable
 
 ARITH = frozenset((ir.BinOp.Add, ir.BinOp.Sub, ir.BinOp.Mult, ir.BinOp.Div, ir.BinOp.Mod,
                    ir.BinOp.BitAnd, ir.BinOp.BitOr, ir.BinOp.BitXor))
 SHIFT = frozenset((ir.BinOp.LShift, ir.BinOp.RShift))
+#: ir-core has two classes of this name; zuspec-fe-sv makes the one that
+#: ``zuspec.ir.core`` does not export.
+IF_EXP = (ir.ExprIfExp, ExprIfExp)
 REDUCE = frozenset((ir.UnaryOp.AndReduce, ir.UnaryOp.OrReduce, ir.UnaryOp.XorReduce))
 
 
@@ -106,7 +110,7 @@ def _selfdet(e: ir.Expr, scope: Scope) -> Ty:
             raise ProcError("a chain of comparisons is not supported")
         pair(e.left, e.comparators[0], scope)
         return BIT
-    if isinstance(e, ir.ExprIfExp):
+    if isinstance(e, IF_EXP):
         selfdet(e.test, scope)
         a, b = pair(e.body, e.orelse, scope)
         return a if a.struct and a == b else common(a, b)

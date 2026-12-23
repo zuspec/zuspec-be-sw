@@ -5,6 +5,7 @@ random. Verilator computes them for random and corner inputs into a file; the C
 made from the same source computes them again and compares.
 """
 import random
+import os
 import re
 import shutil
 import subprocess
@@ -52,6 +53,10 @@ CHOSEN = """
  64   16'(u8 + u8)
  64   16'(s8)
  s64  4'(s13)
+ 64   16'(4'(u8))
+ 87   87'(8'(s128))
+ 64   (4'(u8)) + u8
+ 64   signed'(4'(u8 + u8))
  64   signed'(u8)
  64   unsigned'(s8)
  128  int'(u8) - int'(u13)
@@ -175,7 +180,13 @@ class Gen:
         k = r.randrange(14)
         if k < 5:
             (a, wa), (b, wb) = self.expr(d - 1), self.expr(d - 1)
-            return f"({a} {r.choice(['+', '-', '*', '&', '|', '^', '+', '-', '/', '%'])} {b})", max(wa, wb)
+            op = r.choice(['+', '-', '*', '&', '|', '^', '+', '-', '/', '%'])
+            if op == "/":
+                # An odd dividend, for two faults of Verilator 5.055: x / x is
+                # 1 also for x = 0 (x / 0 is 0 otherwise), and the least value
+                # of 64 bits / -1 is 0 (it is 2**63: the least value again).
+                a, wa = f"({a} | 2'sd1)", max(wa, 2)
+            return f"({a} {op} {b})", max(wa, wb)
         if k == 5:
             (a, wa), (b, _) = self.expr(d - 1), self.expr(d - 1)
             b = r.choice((b, str(r.randrange(70)), r.choice(("u3", "s3", "u8"))))
@@ -217,7 +228,7 @@ class Gen:
 
 def wires():
     out = [tuple(line.split(None, 1)) for line in CHOSEN.strip().splitlines()]
-    g = Gen(1)
+    g = Gen(int(os.environ.get("ZSP_EXPR_SEED", "1")))
     while len(out) < len(CHOSEN.strip().splitlines()) + RANDOM_WIRES:
         t, w = g.expr(g.r.randint(1, 4))
         out.append((g.r.choice(("", "s")) + str(g.r.choice((w, g.r.randint(1, 128), 64, 128))), t))
@@ -366,7 +377,7 @@ int main(void) {{
     (d / f"{name}.c").write_text(c)
     r = subprocess.run(["gcc", "-std=gnu11", "-O1", "-Wall", "-Wno-unused", "-Werror",
                         # about what a random expression says, not how it is written in C
-                        "-Wno-tautological-compare", "-Wno-bool-operation", "-Wno-bool-compare",
+                        "-Wno-tautological-compare", "-Wno-bool-operation", "-Wno-bool-compare", "-Wno-xor-used-as-pow",
                         "-fsanitize=undefined", "-fno-sanitize-recover", "-o", name, f"{name}.c"],
                        cwd=d, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[:3000]

@@ -147,11 +147,10 @@ def generate(src, room=None):
     chans = cm.map(top)
     assert chans is not None, [str(e) for e in cm.reporter.errors]
     comps = {}
-    for m in top.body:
-        if m.kind == pyslang.ast.SymbolKind.Instance and m.name in ("f", "s"):
-            mm = ModuleMapper(types.map_type)
-            comps[m.name] = mm.map(m)
-            assert comps[m.name] is not None, [str(e) for e in mm.reporter.errors]
+    for name, m in cm.instances.items():
+        mm = ModuleMapper(types.map_type)
+        comps[name] = mm.map(m)
+        assert comps[name] is not None, [str(e) for e in mm.reporter.errors]
     p = GformProgram(types.types)
     p.cluster("pair", comps, chans)
     ct = {ch.name: p.channel(ch) for ch in chans}
@@ -434,3 +433,26 @@ def test_runs_refuse_what_depends_on_time(edits, text, line):
              ("age != 0 && !full && m.has", "age != 0 && !full && m.has && m.item.n == 4'd3")]])
 def test_runs_accept_what_does_not(edits):
     generate(edited(steady(), *edits), {})
+
+
+#: The same with the first module two levels down.
+LEVELS = DESIGN.replace("@B@", "1").replace("module top (", """module inner (input bit clk, input bit rst, rv_if.cons i, rv_if.prod m);
+  if (1) begin : g first f (.*); end
+endmodule
+module outer (input bit clk, input bit rst, rv_if.cons i, rv_if.prod m);
+  inner u [1] (.clk, .rst, .i(i), .m(m));
+endmodule
+module top (""").replace("first f (.clk", "outer f (.clk")
+
+
+def test_a_module_in_levels_gives_the_same(tmp_path):
+    p, ct = generate(LEVELS)
+    assert set(ct) == set("imo") and "m_f_u_0__g_f;" in p.text()
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert run_c(tmp_path / "a", LEVELS) == run_c(tmp_path / "b", DESIGN.replace("@B@", "1"))
+
+
+def test_two_names_that_are_one_in_c():
+    with pytest.raises(ProcError, match="'f.g' and 'f_g' have the same name in C"):
+        GformProgram._ends({"f.g": None, "f_g": None}, [])

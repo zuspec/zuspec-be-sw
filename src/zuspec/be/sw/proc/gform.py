@@ -548,6 +548,12 @@ class GformProgram:
     @staticmethod
     def _ends(modules, channels) -> Dict[str, Dict[str, str]]:
         """For each module: its ports, and the channel at each."""
+        for what, names in (("modules", modules), ("channels", [ch.name for ch in channels])):
+            seen: Dict[str, str] = {}
+            for n in names:
+                if seen.setdefault(c_ident(n), n) != n:
+                    raise ProcError(f"the {what} '{seen[c_ident(n)]}' and '{n}' have the same "
+                                    f"name in C, {c_ident(n)}")
         at: Dict[str, Dict[str, str]] = {i: {} for i in modules}
         for ch in channels:
             for end in (ch.producer, ch.consumer):

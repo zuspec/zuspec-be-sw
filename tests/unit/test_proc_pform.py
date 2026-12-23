@@ -153,6 +153,27 @@ def test_waits_at_every_depth(tmp_path, caps):
     assert got == want
 
 
+def test_push_hook(tmp_path):
+    """ZSP_ON_PUSH sees each item of each channel as it enters, and is not
+    needed (the other tests do not define it)."""
+    p, ch = generate("    logic [7:0] v; i.get(v); o.put(v + 8'd1);", caps=(1, 2))
+    a, b = ch["i"].c_name, ch["o"].c_name
+    (tmp_path / "m.c").write_text(
+        "#include <stdio.h>\n#include <stdint.h>\n#define ZSP_ON_PUSH(c, p) printf(\"%d\\n\", *(const uint8_t *)(p))\n"
+        + p.text() + f"""
+int main(void) {{
+    static {a} i; static {b} o; zsp_timebase_t *tb = 0; (void)eng;
+    i.q[i.w] = 7; {a}_push(tb, &i); {a}_pop(tb, &i);
+    o.q[o.w] = 8; {b}_push(tb, &o); o.q[o.w] = 9; {b}_push(tb, &o); {b}_pop(tb, &o);
+    return 0; }}""")
+    r = subprocess.run(["gcc", "-Wall", "-Werror", "-I", rt.include_dir(), "m.c",
+                        *map(str, rt.source_files()), "-o", "m", "-lm"],
+                       cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    r = subprocess.run([tmp_path / "m"], capture_output=True, text=True)
+    assert r.stdout.split() == ["7", "8", "9"]
+
+
 def test_state_and_targets(tmp_path):
     """Locals keep their value; fields, bits and parts of a value are set,
     what falls outside is dropped."""

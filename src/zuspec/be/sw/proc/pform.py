@@ -6,7 +6,9 @@ label at each wait. C allows such a label inside a loop or an ``if``, so the
 control flow is that of the source. All locals live in the frame.
 
 A channel is a ring that holds as many items as the buffers of the ``rv_if``
-do. Order and contents are those of the RTL; time is not modelled.
+do. Order and contents are those of the RTL; time is not modelled. A macro
+``ZSP_ON_PUSH(channel, item)``, two pointers, defined before the text sees
+every item that enters a channel.
 """
 import dataclasses as dc
 from typing import Dict, List, Mapping, Tuple
@@ -33,6 +35,9 @@ typedef struct {{
 /* the item at q[w] is there now */
 static inline void {name}_push(zsp_timebase_t *tb, {name} *c) {{
     zsp_thread_t *t = c->getter;
+#ifdef ZSP_ON_PUSH
+    ZSP_ON_PUSH(c, &c->q[c->w]);
+#endif
     c->w = c->w + 1 == {cap} ? 0 : c->w + 1;
     c->n++;
     if (t) {{ c->getter = 0; zsp_timebase_schedule(tb, t); }}

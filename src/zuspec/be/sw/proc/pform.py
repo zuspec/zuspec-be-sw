@@ -6,23 +6,36 @@ label at each wait. C allows such a label inside a loop or an ``if``, so the
 control flow is that of the source. All locals live in the frame.
 
 A channel is a ring that holds as many items as the buffers of the ``rv_if``
-do. Order and contents are those of the RTL; time is not modelled. A macro
-``ZSP_ON_PUSH(channel, item)``, two pointers, defined before the text sees
-every item that enters a channel.
+do, or more. Order and contents are those of the RTL; time is not modelled. A
+macro ``ZSP_ON_PUSH(channel, item)``, two pointers, defined before the text
+sees every item that enters a channel.
+
+An innermost ``while`` loop that waits is also written as a loop without waits
+(a run): it goes round as often as there are items and places for, whatever
+way each round takes, and at most until the loop's own test ends it. The rest,
+and every round that may have to wait, goes the way with waits. As each
+channel has one producer and one consumer, and a process sees a channel only
+through ``get`` and ``put``, contents and order do not depend on this, nor on
+how many items a channel holds. ``PformProgram.loops`` says for each such loop
+whether it has a run, and why not.
 """
 import dataclasses as dc
-from typing import Dict, List, Mapping, Tuple
+from collections import Counter
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 import zuspec.ir.core as ir
 
 from .expr import PRELUDE
-from .stmts import Functions, StmtEmitter
+from .stmts import Functions, StmtEmitter, children, forever, port_call, waits
 from .types import ProcError, Ty, TypeTable, c_ident
 
 HEAD = """\
 #include <stdarg.h>
 #include <string.h>
 #include "zsp_timebase.h"
+#ifndef ZSP_ON_PUSH
+#define ZSP_ON_PUSH(channel, item) ((void)0)
+#endif
 """
 
 _CHANNEL = """\
@@ -32,22 +45,33 @@ typedef struct {{
     uint32_t r, w, n;           /* read and write place, number of items */
     zsp_thread_t *getter, *putter;  /* the thread that waits on each side */
 }} {name};
-/* the item at q[w] is there now */
-static inline void {name}_push(zsp_timebase_t *tb, {name} *c) {{
-    zsp_thread_t *t = c->getter;
-#ifdef ZSP_ON_PUSH
-    ZSP_ON_PUSH(c, &c->q[c->w]);
-#endif
-    c->w = c->w + 1 == {cap} ? 0 : c->w + 1;
-    c->n++;
-    if (t) {{ c->getter = 0; zsp_timebase_schedule(tb, t); }}
+/* items from q[r] on, and places from q[w] on, that lie side by side */
+static inline uint32_t {name}_items(const {name} *c) {{
+    return c->n < {cap} - c->r ? c->n : {cap} - c->r;
 }}
-/* the item at q[r] is no longer needed */
-static inline void {name}_pop(zsp_timebase_t *tb, {name} *c) {{
+static inline uint32_t {name}_places(const {name} *c) {{
+    return {cap} - c->n < {cap} - c->w ? {cap} - c->n : {cap} - c->w;
+}}
+/* k items, side by side from q[w] on, are there now */
+static inline void {name}_pushed(zsp_timebase_t *tb, {name} *c, uint32_t k) {{
+    zsp_thread_t *t = c->getter;
+    c->w = c->w + k == {cap} ? 0 : c->w + k;
+    c->n += k;
+    if (t && k) {{ c->getter = 0; zsp_timebase_schedule(tb, t); }}
+}}
+/* k items, side by side from q[r] on, are no longer needed */
+static inline void {name}_popped(zsp_timebase_t *tb, {name} *c, uint32_t k) {{
     zsp_thread_t *t = c->putter;
-    c->r = c->r + 1 == {cap} ? 0 : c->r + 1;
-    c->n--;
-    if (t) {{ c->putter = 0; zsp_timebase_schedule(tb, t); }}
+    c->r = c->r + k == {cap} ? 0 : c->r + k;
+    c->n -= k;
+    if (t && k) {{ c->putter = 0; zsp_timebase_schedule(tb, t); }}
+}}
+static inline void {name}_push(zsp_timebase_t *tb, {name} *c) {{
+    ZSP_ON_PUSH(c, &c->q[c->w]);
+    {name}_pushed(tb, c, 1);
+}}
+static inline void {name}_pop(zsp_timebase_t *tb, {name} *c) {{
+    {name}_popped(tb, c, 1);
 }}
 """
 
@@ -60,7 +84,7 @@ typedef struct {{
     const {name}_ports_t *io;
 {locals}
 }} {name}_frame_t;
-/* argument at creation: const {name}_ports_t * */
+{runs}/* argument at creation: const {name}_ports_t * */
 zsp_frame_t *{name}(zsp_timebase_t *tb, zsp_thread_t *thread, int idx, va_list *args) {{
     zsp_frame_t *ret = thread->leaf;
     if (!idx) ret = zsp_timebase_alloc_frame(thread, sizeof({name}_frame_t) + 15, {name});
@@ -79,6 +103,25 @@ zsp_frame_t *{name}(zsp_timebase_t *tb, zsp_thread_t *thread, int idx, va_list *
 }}
 """
 
+# One round is certain when n > 0; the caller has seen the loop's test hold.
+_RUN = """\
+/* the loop at {where}, as often as no wait is possible: 0 not at all,
+   1 go on with its test, 2 it is left by a break */
+static int {name}(zsp_timebase_t *tb, {frame} *l) {{
+    uint32_t n = UINT32_MAX, k;
+    int left = 0;
+{ports}
+    if (!n) return 0;
+{load}
+    do {{
+{body}
+    }} while (--n && {test});
+{store}
+{commit}
+    return 1 + left;
+}}
+"""
+
 
 @dc.dataclass(frozen=True)
 class Channel:
@@ -88,9 +131,146 @@ class Channel:
     c_name: str
 
 
+@dc.dataclass(frozen=True)
+class Loop:
+    """An innermost loop that waits. ``why``: the reason why it has no run,
+    None if it has one."""
+    process: str
+    loc: Any
+    why: Optional[str]
+
+    def __str__(self):
+        at = f"{self.loc.file}:{self.loc.line}: " if self.loc else ""
+        return f"{at}{self.process}: " + (f"beat by beat: {self.why}" if self.why else "in runs")
+
+
+def _stmts(s) -> list:
+    return [c for c in children(s) if isinstance(c, ir.Stmt)]
+
+
+def _innermost(stmts):
+    """The loops that wait and have no loop in them that does."""
+    for s in stmts:
+        inner = list(_innermost(_stmts(s)))
+        yield from inner
+        if isinstance(s, (ir.StmtWhile, ir.StmtFor)) and not inner and waits([s]):
+            yield s
+
+
+def _uses(stmts) -> Counter:
+    """How often one pass of ``stmts`` uses each port at most. No loop in it waits."""
+    n = Counter()
+    for s in stmts:
+        if isinstance(s, ir.StmtIf):
+            n += _uses(s.body) | _uses(s.orelse)
+        elif isinstance(s, ir.StmtExpr) and port_call(s.expr):
+            n[port_call(s.expr)[0]] += 1
+    return n
+
+
+def beat_ports(comp: ir.DataTypeComponent) -> Set[str]:
+    """The ports used in the innermost loops of a P-form module, except in a
+    ``while (1)`` around the whole: those where a channel with room for many
+    items lets a run be long."""
+    return {p for b in comp.proc_blocks for s in _innermost(b.body) if not forever(s)
+            for p in _uses(s.body)}
+
+
+def _channel(ports, port, method, args) -> Channel:
+    """The channel of a ``get`` or ``put``, or the refusal."""
+    if port not in ports:
+        raise ProcError(f"'{port}' is not a port of this process")
+    allowed, ch = ports[port]
+    if method != allowed or len(args) != 1:
+        raise ProcError(f"'{port}.{method}' with {len(args)} argument(s): this port has "
+                        f"only {allowed}(item)")
+    return ch
+
+
+class _Run(StmtEmitter):
+    """The body of a loop, without waits, on copies of the locals."""
+
+    def __init__(self, process: "_Process"):
+        super().__init__(process.types, process.functions, "v_")
+        self.ports = process.ports
+        # The names as they are at the loop: C names come out as in the process.
+        self._names = [{n: v and (v[0], "v_" + v[1][len(process.prefix):]) for n, v in d.items()}
+                       for d in process._names]
+        self._c_names = set(process._c_names)
+        self._outer = {v[1]: v[0] for d in self._names for v in d.values() if v}
+        self.used: Set[str] = set()
+        self.written: Set[str] = set()
+        self._item = None
+        self._loops = 0
+        self.breaks = False         # whether a break leaves the loop itself
+        self._depth = 1
+
+    def lookup(self, name):
+        if name == "<item>":
+            return self._item
+        v = super().lookup(name)
+        if v and v[1] in self._outer:
+            self.used.add(v[1])
+        return v
+
+    def _path(self, e):
+        root = e
+        while isinstance(root, ir.ExprAttribute):
+            root = root.value
+        if isinstance(root, ir.ExprRefLocal):
+            v = self.lookup(root.name)
+            if v and v[1] in self._outer:
+                self.written.add(v[1])
+        return super()._path(e)
+
+    def stmt(self, s):
+        if isinstance(s, ir.StmtBreak) and not self._loops:
+            self.breaks = True
+            self.out("left = 1;")
+        loop = isinstance(s, (ir.StmtWhile, ir.StmtFor))
+        self._loops += loop
+        super().stmt(s)
+        self._loops -= loop
+
+    def channel_call(self, port, method, args):
+        ch, p = _channel(self.ports, port, method, args), c_ident(port)
+        if method == "get":
+            self._item = (ch.item, f"q_{p}[k_{p}]")
+            self.assign(args[0], ir.ExprRefLocal(name="<item>"))
+        else:
+            self.out(f"q_{p}[k_{p}] = {self.em.assign(args[0], ch.item)};")
+            self.out(f"ZSP_ON_PUSH(c_{p}, &q_{p}[k_{p}]);")
+        self.out(f"k_{p}++;")
+
+    def text(self, name: str, frame: str, s: ir.StmtWhile, uses: Mapping[str, int]) -> str:
+        test = self.em.true(s.test)
+        self.block(s.body)
+        ports, commit = [], []
+        for port, n in uses.items():
+            way, ch = self.ports[port]
+            p, get = c_ident(port), way == "get"
+            ports += [f"{ch.c_name} *c_{p} = l->io->{p};",
+                      f"{self.types.store(ch.item)} *restrict q_{p} = &c_{p}->q[c_{p}->{'r' if get else 'w'}];",
+                      f"uint32_t k_{p} = 0;",
+                      f"k = {ch.c_name}_{'items' if get else 'places'}(c_{p}){f' / {n}' if n > 1 else ''};",
+                      "if (k < n) n = k;"]
+            commit.append(f"{ch.c_name}_{'popped' if get else 'pushed'}(tb, c_{p}, k_{p});")
+        load = [f"{self.types.store(self._outer[c])} {c} = l->{c[2:]};" for c in sorted(self.used)]
+        load += self.declarations(" = {0}")
+        lines = lambda x: "\n".join("    " + v for v in x)
+        return _RUN.format(
+            name=name, frame=frame, where=f"line {s.loc.line}" if s.loc else "an unknown line",
+            ports=lines(ports), load=lines(load), body="\n".join(self.lines), test=test,
+            store=lines(f"l->{c[2:]} = {c};" for c in sorted(self.written)), commit=lines(commit))
+
+
 class _Process(StmtEmitter):
-    def __init__(self, types: TypeTable, functions: Functions, ports: Mapping[str, Tuple[str, Channel]]):
+    def __init__(self, name: str, types: TypeTable, functions: Functions,
+                 ports: Mapping[str, Tuple[str, Channel]]):
         super().__init__(types, functions, "l->")
+        self.name = name
+        self.runs: List[str] = []
+        self.loops: List[Loop] = []
         self.ports = ports          # port: ("get" or "put", its channel)
         self.places = 1
         self._item = None
@@ -99,13 +279,32 @@ class _Process(StmtEmitter):
         # "<item>": the item a get takes, as the value of an assignment
         return self._item if name == "<item>" else super().lookup(name)
 
+    def loop(self, s):
+        if not waits(s.body) or any(True for _ in _innermost(s.body)):
+            return None
+        uses = _uses(s.body)
+        small = [p for p, n in uses.items() if p in self.ports and self.ports[p][1].capacity < 2 * n]
+        why = None
+        if isinstance(s, ir.StmtFor):
+            why = "it is a for loop, only while loops become runs"
+        elif small:
+            why = ", ".join(f"the channel at '{p}' has no room for two rounds" for p in small)
+        self.loops.append(Loop(self.name, s.loc, why))
+        if why:
+            return None
+        name = f"{self.name}_run{len(self.runs)}"
+        run = _Run(self)
+        self.runs.append(run.text(name, f"{self.name}_frame_t", s, uses))
+        self._depth += 1
+        if run.breaks:
+            self.out(f"switch ({name}(tb, l)) {{ case 1: continue; case 2: goto {name}_left; }}")
+        else:
+            self.out(f"if ({name}(tb, l)) continue;")
+        self._depth -= 1
+        return f"{name}_left:;" if run.breaks else None
+
     def channel_call(self, port, method, args):
-        if port not in self.ports:
-            raise ProcError(f"'{port}' is not a port of this process")
-        allowed, ch = self.ports[port]
-        if method != allowed or len(args) != 1:
-            raise ProcError(f"'{port}.{method}' with {len(args)} argument(s): this port has "
-                            f"only {allowed}(item)")
+        ch = _channel(self.ports, port, method, args)
         c = f"l->io->{c_ident(port)}"
         get = method == "get"
         # What a put sends depends on locals only, and they do not change in
@@ -135,6 +334,8 @@ class PformProgram:
         self.types = TypeTable(types)
         self._channels: Dict[Tuple[str, int], Channel] = {}
         self._processes: Dict[str, str] = {}
+        #: The innermost loops that wait, of all processes so far.
+        self.loops: List[Loop] = []
 
     def channel(self, item_type: ir.DataType, capacity: int) -> Channel:
         """The channel type for an ``ItemChannel``'s item type and capacity."""
@@ -170,15 +371,16 @@ class PformProgram:
                 raise ProcError(f"port '{ep.name}' and its channel have different items", ep.loc)
             ports[ep.name] = (way, ch)
         functions = Functions(self.types, comp.proc_funcs, f"{name}_fn")
-        p = _Process(self.types, functions, ports)
+        p = _Process(name, self.types, functions, ports)
         try:
             p.list(blocks[0].body, top=True)
         except ProcError as err:
             if err.loc is None:
                 err.loc = blocks[0].loc
             raise
+        self.loops += p.loops
         self._processes[name] = functions.text() + "\n" + _PROCESS.format(
-            name=name, body="\n".join(p.lines),
+            name=name, body="\n".join(p.lines), runs="".join(f"{x}\n" for x in p.runs),
             ports="\n".join(f"    {ch.c_name} *{c_ident(n)};" for n, (_, ch) in ports.items()),
             locals="\n".join(f"    {d}" for d in p.declarations()))
 

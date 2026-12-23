@@ -273,8 +273,11 @@ class StmtEmitter(Scope):
             if forever(s) and not _leaves(s.body) and not waits(s.body):
                 raise ProcError("a loop without an end and without a wait")
             self.out(f"while ({self.em.true(s.test)}) {{")
+            after = self.loop(s)
             self._nest(s.body)
             self.out("}")
+            if after:
+                self.out(after)
         elif isinstance(s, ir.StmtFor):
             self._for(s)
         elif isinstance(s, ir.StmtBreak):
@@ -292,6 +295,10 @@ class StmtEmitter(Scope):
         else:
             what = s.expr if isinstance(s, ir.StmtExpr) else s
             raise ProcError(f"statement {type(what).__name__} is not supported")
+
+    def loop(self, s: ir.Stmt) -> Optional[str]:
+        """Called at each loop, for a ``while`` as its body begins. May add
+        lines there, and returns a line for the place after the loop."""
 
     def channel_call(self, port: str, method: str, args: List[ir.Expr]) -> None:
         raise ProcError("a channel call outside a process")
@@ -327,6 +334,7 @@ class StmtEmitter(Scope):
         step = ir.ExprBin(lhs=v, op=ir.BinOp.Add if k > 0 else ir.BinOp.Sub,
                           rhs=ir.ExprConstant(value=abs(k), loc=loc), loc=loc)
         ty, c = self._path(v)
+        self.loop(s)
         self.out(f"for ({c} = {self.em.assign(first, ty)}; {self.em.true(test)}; "
                  f"{c} = {self.em.assign(step, ty)}) {{")
         self._nest(s.body)

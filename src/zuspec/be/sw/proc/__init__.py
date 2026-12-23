@@ -12,9 +12,9 @@ source line; nothing is left out of the C silently.
 """
 from .expr import PRELUDE, ExprEmitter
 from .gform import GChannel, GformProgram
-from .pform import Channel, PformProgram
+from .pform import Channel, Loop, PformProgram, beat_ports
 from .types import ProcError, Ty, TypeTable
 from .widths import Scope, selfdet
 
-__all__ = ["Channel", "ExprEmitter", "GChannel", "GformProgram", "PRELUDE", "PformProgram", "ProcError",
-           "Scope", "Ty", "TypeTable", "selfdet"]
+__all__ = ["Channel", "ExprEmitter", "GChannel", "GformProgram", "Loop", "PRELUDE", "PformProgram",
+           "ProcError", "Scope", "Ty", "TypeTable", "beat_ports", "selfdet"]

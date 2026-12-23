@@ -1,5 +1,6 @@
 """P-form processes as C coroutines: small modules read by zuspec-fe-sv, built
 with gcc against zuspec-rt-core and run."""
+import random
 import subprocess
 
 import pytest
@@ -151,6 +152,104 @@ def test_waits_at_every_depth(tmp_path, caps):
         want.append(next(it)[0])
     got = run(tmp_path, [a << 4 | n for a, n in items], body, ti="desc_t", caps=caps)
     assert got == want
+
+
+RUNS = """
+    desc_t d; logic [7:0] sum; int k; logic odd;
+    i.get(d);
+    sum = 0; k = 0; odd = 0;
+    while (k < int'(d.n)) begin
+      desc_t x; logic [7:0] y;
+      k++;
+      if (odd || k == 1) i.get(x); else begin x = d; x.a = 8'd3; end
+      odd = !odd;
+      if (x.n == 4'd15) break;
+      if (x.n == 4'd14) continue;
+      y = 0;
+      for (int j = 0; j < 9; j++) begin if (j == int'(x.n)) break; y += x.a; end
+      o.put(y);
+      if (x.n[0]) o.put(8'(k));
+      sum += y;
+    end
+    o.put(sum ^ 8'(k) ^ {7'd0, odd});"""
+
+
+def runs_model(items):
+    it, out = iter(items), []
+    for a, n in it:
+        s = k = odd = 0
+        while k < n:
+            k += 1
+            x = next(it) if odd or k == 1 else (3, n)
+            odd ^= 1
+            if x[1] == 15:
+                break
+            if x[1] == 14:
+                continue
+            y = x[0] * min(x[1], 9) & 255
+            out += [y, k] if x[1] & 1 else [y]
+            s = s + y & 255
+        out.append(s ^ k ^ odd)
+    return out
+
+
+@pytest.mark.parametrize("caps", [(1, 1), (2, 3), (2, 4), (3, 5), (7, 4), (64, 64)])
+def test_runs(tmp_path, caps):
+    """A loop with a break, a continue, gets and puts that not every round
+    does, and a loop in it: the same for each number of places."""
+    rng = random.Random(1)
+    items = []
+    for _ in range(60):
+        n = rng.randrange(14)
+        items.append((rng.randrange(256), n))
+        items += [(rng.randrange(256), rng.choice([15, 14, 1, 2, 5, 8, 9, 12])) for _ in range(n)]
+    while True:                         # as many items as the module takes
+        try:
+            want = runs_model(items)
+            break
+        except StopIteration:
+            items.pop()
+    assert len(want) > 100
+    p, _ = generate(RUNS, ti="desc_t", caps=caps)
+    assert [bool(l.why) for l in p.loops] == [caps[0] < 2 or caps[1] < 4]
+    assert ("eng_run0" in p.text()) == (not p.loops[0].why)
+    assert run(tmp_path, [a << 4 | n for a, n in items], RUNS, ti="desc_t", caps=caps) == want
+
+
+def test_a_run_is_long(tmp_path):
+    """With room, the rounds are done in runs and not one by one."""
+    p, ch = generate("""    logic [7:0] n, v; i.get(n);
+    while (n != 0) begin i.get(v); o.put(v); n--; end""", caps=(64, 64))
+    a, b = ch["i"].c_name, ch["o"].c_name
+    (tmp_path / "m.c").write_text(p.text() + f"""
+#include <stdio.h>
+int main(void) {{
+    static {a} i; static {b} o; eng_ports_t io = {{.i = &i, .o = &o}};
+    eng_frame_t l = {{.io = &io, .n = 100}}; (void)eng;
+    i.r = 60; i.w = 50; i.n = 54;
+    int x = eng_run0(0, &l); printf("%d %d %u %u\\n", x, l.n, i.n, o.n);
+    x = eng_run0(0, &l); printf("%d %d %u %u\\n", x, l.n, i.n, o.n);
+    x = eng_run0(0, &l); printf("%d %d %u %u\\n", x, l.n, i.n, o.n);
+    return 0; }}""")
+    r = subprocess.run(["gcc", "-Wall", "-Werror", "-I", rt.include_dir(), "m.c",
+                        *map(str, rt.source_files()), "-o", "m", "-lm"],
+                       cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    r = subprocess.run([tmp_path / "m"], capture_output=True, text=True)
+    assert r.stdout.split("\n")[:3] == ["1 96 50 4", "1 46 0 54", "0 46 0 54"]
+
+
+@pytest.mark.parametrize("body, caps, why", [
+    ("    logic [7:0] v; i.get(v); o.put(v);", (4, 4), [None]),
+    ("    logic [7:0] v; for (int k = 0; k < 4; k++) begin i.get(v); o.put(v); end", (4, 4), ["for loop"]),
+    ("    logic [7:0] v; v = 1; while (v != 0) begin i.get(v); o.put(v); end", (4, 1), ["'o'"]),
+    ("    logic [7:0] v; v = 1; while (v != 0) begin i.get(v); o.put(v); end", (4, 4), [None]),
+])
+def test_loops_are_reported(body, caps, why):
+    p, _ = generate(body, caps=caps)
+    assert len(p.loops) == len(why)
+    for l, w in zip(p.loops, why):
+        assert l.loc.line and (w in l.why if w else l.why is None), str(l)
 
 
 def test_push_hook(tmp_path):

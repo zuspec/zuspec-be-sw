@@ -40,7 +40,8 @@ import zuspec.ir.core as ir
 
 from .choice import depends_on_time
 from .expr import PRELUDE
-from .stmts import Functions, StmtEmitter, port_call, walk
+from .pruns import RunLoop, process_run
+from .stmts import Functions, StmtEmitter, port_call, ports_of, walk
 from .types import ProcError, Ty, TypeTable, c_ident
 
 HEAD = """\
@@ -410,6 +411,11 @@ def _calls(node) -> List[str]:
     return list(dict.fromkeys(c[0] for c in calls if c and c[1] in ("load", "pop")))
 
 
+def _is_process(comp: ir.DataTypeComponent) -> bool:
+    """Whether a module has the P-form."""
+    return any(b.kind is ir.ProcKind.TASK for b in comp.proc_blocks)
+
+
 class GformProgram:
     """The C text for clusters of G-form modules. ``types`` is
     ``TypeMapper.types`` of ``zuspec-fe-sv``."""
@@ -419,6 +425,8 @@ class GformProgram:
         self._channels: Dict[Tuple[Ty, int, int], GChannel] = {}
         self._run_channels: Dict[Tuple[Ty, int], RunChannel] = {}
         self._texts: Dict[str, str] = {}
+        #: The innermost loops that wait, of all P-form modules in ``cluster_runs``.
+        self.loops: List[RunLoop] = []
 
     def channel(self, ch: ir.ItemChannel) -> GChannel:
         """The C type of a channel."""
@@ -460,17 +468,7 @@ class GformProgram:
         if len(blocks) != 1 or blocks[0].kind is not ir.ProcKind.STEP:
             raise ProcError(f"'{comp.name}' is not a G-form module: it needs one always_ff "
                             "with guarded actions", getattr(comp, "loc", None))
-        blk, ports = blocks[0], {}
-        for ep in comp.api_endpoints:
-            way = {"fw_get_if": "get", "fw_put_if": "put"}.get(ep.api)
-            if way is None:
-                raise ProcError(f"port '{ep.name}' is a {ep.api}", ep.loc)
-            ch = channels.get(ep.name)
-            if ch is None:
-                raise ProcError(f"no channel for port '{ep.name}'", ep.loc)
-            if self.types.ty(ep.api_params["T"]) != ch.item:
-                raise ProcError(f"port '{ep.name}' and its channel have different items", ep.loc)
-            ports[ep.name] = (way, ch)
+        blk, ports = blocks[0], ports_of(self.types, comp, channels)
         functions = Functions(self.types, comp.proc_funcs, f"{name}_fn")
         n = 0
         while n < len(blk.body) and isinstance(blk.body[n], ir.StmtAnnAssign):
@@ -587,6 +585,10 @@ class GformProgram:
     def _run_module(self, name: str, comp: ir.DataTypeComponent,
                     channels: Mapping[str, RunChannel]) -> List[str]:
         """Adds the C of a module that runs; returns its ports in the order of ``run``."""
+        if _is_process(comp):
+            ports, self._texts[name], loops = process_run(name, comp, self.types, channels, _ring)
+            self.loops += loops
+            return ports
         blk, ports, n, functions = self._read(name, comp, channels)
         actions, alone = blk.body[n:], []
 
@@ -645,7 +647,8 @@ class GformProgram:
                      channels: Sequence[ir.ItemChannel], room: Mapping[str, int] = {}) -> None:
         """Adds ``<name>_t`` with ``<name>_init`` (state after the reset) and
         ``<name>_run`` for the modules and channels, named as in ``cluster``.
-        ``room``: the size of a channel, if not the RTL's; a long run needs much."""
+        ``room``: the size of a channel, if not the RTL's; a long run needs much.
+        A module may also have the P-form (:mod:`.pruns`)."""
         if name in self._texts:
             raise ProcError(f"two clusters with the name '{name}'")
         for n in set(room) - {ch.name for ch in channels}:
@@ -655,6 +658,10 @@ class GformProgram:
         fields, init, step, left = [], [], [], []
         for i, ends in self._ends(modules, channels).items():
             c, f = c_ident(i), f"{name}_{c_ident(i)}"
+            if len(set(ends.values())) < len(ends) and _is_process(modules[i]):
+                # it could go on for ever in one call
+                raise ProcError(f"'{modules[i].name}' has both ends of a channel, which is not "
+                                "supported for a P-form module", getattr(modules[i], "loc", None))
             ports = self._run_module(f, modules[i], {p: ctype[n] for p, n in ends.items()})
             args = "".join(f", &t->c_{c_ident(ends[p])}" for p in ports)
             fields += [f"    {f}_t m_{c};", f"    uint8_t awake_{c};"]

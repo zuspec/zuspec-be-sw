@@ -7,6 +7,7 @@
 - :mod:`.pform`: processes that wait in ``get`` and ``put``, and their channels
 - :mod:`.gform`: modules of guarded actions, clock by clock
   or many clocks at once, and their channels
+- :mod:`.pruns`: a process of the P-form among those that do many clocks at once
 
 What cannot be translated is refused with a :class:`ProcError` that names the
 source line; nothing is left out of the C silently.

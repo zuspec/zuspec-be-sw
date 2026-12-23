@@ -75,6 +75,23 @@ def port_call(e) -> Optional[Tuple[str, str, List[ir.Expr]]]:
     return h.elements[0].name, e.func.attr, list(e.args)
 
 
+def ports_of(types: TypeTable, comp: ir.DataTypeComponent, channels: Mapping) -> Dict[str, tuple]:
+    """{port: ("get" or "put", its channel)} for a module; ``channels`` has the
+    channel at each port, a class with the ``item`` type."""
+    ports = {}
+    for ep in comp.api_endpoints:
+        way = {"fw_get_if": "get", "fw_put_if": "put"}.get(ep.api)
+        if way is None:
+            raise ProcError(f"port '{ep.name}' is a {ep.api}", ep.loc)
+        ch = channels.get(ep.name)
+        if ch is None:
+            raise ProcError(f"no channel for port '{ep.name}'", ep.loc)
+        if types.ty(ep.api_params["T"]) != ch.item:
+            raise ProcError(f"port '{ep.name}' and its channel have different items", ep.loc)
+        ports[ep.name] = (way, ch)
+    return ports
+
+
 class Functions:
     """The functions of one module as static C functions, made on first use.
     ``prefix`` keeps them apart from those of other modules."""

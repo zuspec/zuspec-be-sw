@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 import zuspec.ir.core as ir
 
 from .expr import PRELUDE
-from .stmts import Functions, StmtEmitter, children, forever, port_call, waits
+from .stmts import Functions, StmtEmitter, children, forever, port_call, ports_of, waits
 from .types import ProcError, Ty, TypeTable, c_ident
 
 HEAD = """\
@@ -107,7 +107,7 @@ zsp_frame_t *{name}(zsp_timebase_t *tb, zsp_thread_t *thread, int idx, va_list *
 _RUN = """\
 /* the loop at {where}, as often as no wait is possible: 0 not at all,
    1 go on with its test, 2 it is left by a break */
-static int {name}(zsp_timebase_t *tb, {frame} *l) {{
+static int {name}({params}) {{
     uint32_t n = UINT32_MAX, k;
     int left = 0;
 {ports}
@@ -235,12 +235,28 @@ class _Run(StmtEmitter):
     def channel_call(self, port, method, args):
         ch, p = _channel(self.ports, port, method, args), c_ident(port)
         if method == "get":
-            self._item = (ch.item, f"q_{p}[k_{p}]")
+            self._item = (ch.item, self.place(p))
             self.assign(args[0], ir.ExprRefLocal(name="<item>"))
         else:
-            self.out(f"q_{p}[k_{p}] = {self.em.assign(args[0], ch.item)};")
-            self.out(f"ZSP_ON_PUSH(c_{p}, &q_{p}[k_{p}]);")
+            self.out(f"{self.place(p)} = {self.em.assign(args[0], ch.item)};")
+            self.out(f"ZSP_ON_PUSH(c_{p}, &{self.place(p)});")
         self.out(f"k_{p}++;")
+
+    # What depends on the kind of channel and on who calls the process.
+
+    def place(self, p: str) -> str:
+        """The next item or place of port ``p``."""
+        return f"q_{p}[k_{p}]"
+
+    def params(self, frame: str, ports) -> str:
+        return f"zsp_timebase_t *tb, {frame} *l"
+
+    def open(self, p: str, get: bool, ch) -> List[str]:
+        return [f"{ch.c_name} *c_{p} = l->io->{p};",
+                f"{self.types.store(ch.item)} *restrict q_{p} = &c_{p}->q[c_{p}->{'r' if get else 'w'}];"]
+
+    def close(self, p: str, get: bool, ch) -> str:
+        return f"{ch.c_name}_{'popped' if get else 'pushed'}(tb, c_{p}, k_{p});"
 
     def text(self, name: str, frame: str, s: ir.StmtWhile, uses: Mapping[str, int]) -> str:
         test = self.em.true(s.test)
@@ -249,22 +265,24 @@ class _Run(StmtEmitter):
         for port, n in uses.items():
             way, ch = self.ports[port]
             p, get = c_ident(port), way == "get"
-            ports += [f"{ch.c_name} *c_{p} = l->io->{p};",
-                      f"{self.types.store(ch.item)} *restrict q_{p} = &c_{p}->q[c_{p}->{'r' if get else 'w'}];",
+            ports += [*self.open(p, get, ch),
                       f"uint32_t k_{p} = 0;",
                       f"k = {ch.c_name}_{'items' if get else 'places'}(c_{p}){f' / {n}' if n > 1 else ''};",
                       "if (k < n) n = k;"]
-            commit.append(f"{ch.c_name}_{'popped' if get else 'pushed'}(tb, c_{p}, k_{p});")
+            commit.append(self.close(p, get, ch))
         load = [f"{self.types.store(self._outer[c])} {c} = l->{c[2:]};" for c in sorted(self.used)]
         load += self.declarations(" = {0}")
         lines = lambda x: "\n".join("    " + v for v in x)
         return _RUN.format(
-            name=name, frame=frame, where=f"line {s.loc.line}" if s.loc else "an unknown line",
+            name=name, params=self.params(frame, uses), where=f"line {s.loc.line}" if s.loc else "an unknown line",
             ports=lines(ports), load=lines(load), body="\n".join(self.lines), test=test,
             store=lines(f"l->{c[2:]} = {c};" for c in sorted(self.written)), commit=lines(commit))
 
 
 class _Process(StmtEmitter):
+    RUN = _Run
+    FRAME = "_frame_t"          # of the struct with the locals, after the name
+
     def __init__(self, name: str, types: TypeTable, functions: Functions,
                  ports: Mapping[str, Tuple[str, Channel]]):
         super().__init__(types, functions, "l->")
@@ -294,15 +312,19 @@ class _Process(StmtEmitter):
         if why:
             return None
         name = f"{self.name}_run{len(self.runs)}"
-        run = _Run(self)
-        self.runs.append(run.text(name, f"{self.name}_frame_t", s, uses))
+        run = self.RUN(self)
+        self.runs.append(run.text(name, self.name + self.FRAME, s, uses))
+        call = self.run_call(name, uses)
         self._depth += 1
         if run.breaks:
-            self.out(f"switch ({name}(tb, l)) {{ case 1: continue; case 2: goto {name}_left; }}")
+            self.out(f"switch ({call}) {{ case 1: continue; case 2: goto {name}_left; }}")
         else:
-            self.out(f"if ({name}(tb, l)) continue;")
+            self.out(f"if ({call}) continue;")
         self._depth -= 1
         return f"{name}_left:;" if run.breaks else None
+
+    def run_call(self, name: str, ports) -> str:
+        return f"{name}(tb, l)"
 
     def channel_call(self, port, method, args):
         ch = _channel(self.ports, port, method, args)
@@ -360,17 +382,7 @@ class PformProgram:
                             "that waits in get and put", getattr(comp, "loc", None))
         if name in self._processes:
             raise ProcError(f"two processes with the name '{name}'")
-        ports = {}
-        for ep in comp.api_endpoints:
-            way = {"fw_get_if": "get", "fw_put_if": "put"}.get(ep.api)
-            if way is None:
-                raise ProcError(f"port '{ep.name}' is a {ep.api}", ep.loc)
-            ch = channels.get(ep.name)
-            if ch is None:
-                raise ProcError(f"no channel for port '{ep.name}'", ep.loc)
-            if self.types.ty(ep.api_params["T"]) != ch.item:
-                raise ProcError(f"port '{ep.name}' and its channel have different items", ep.loc)
-            ports[ep.name] = (way, ch)
+        ports = ports_of(self.types, comp, channels)
         functions = Functions(self.types, comp.proc_funcs, f"{name}_fn")
         p = _Process(name, self.types, functions, ports)
         try:

@@ -131,7 +131,7 @@ int main(void) {
 PRINT = """printf("%d %d%d%d%d %d %d\\n", i_ready, i_has, m_has, m_room, o_room, o_valid, o_valid ? o_data : 0);"""
 
 
-def generate(src, edit=lambda t: t):
+def generate(src, room=None):
     c = pyslang.ast.Compilation()
     c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(RV_IF + src, pyslang.SourceManager(), "m.sv"))
     errors = [d for d in c.getAllDiagnostics() if d.isError()]
@@ -150,6 +150,8 @@ def generate(src, edit=lambda t: t):
     p = GformProgram(types.types)
     p.cluster("pair", comps, chans)
     ct = {ch.name: p.channel(ch) for ch in chans}
+    if room is not None:
+        p.cluster_runs("runs", comps, chans, room)
     return p, ct
 
 
@@ -247,3 +249,98 @@ def test_refused_with_position(old, new, text):
 
 def test_reset_may_read_before_it_writes():
     generate(DESIGN.replace("@B@", "1").replace("run <= 1'b0; left <= 4'd0;", "run <= 1'b0; left <= left;"))
+
+
+# ---- many clocks at once
+
+def steady(buf=1):
+    """The design with results that do not depend on time: ``tick`` fires only
+    with ``take``, and its write is the one that counts."""
+    src = DESIGN.replace("@B@", str(buf))
+    old = "if (age != 0 && !full) begin : tick"
+    assert src.count(old) == 1
+    return src.replace(old, "if (age != 0 && !full && m.has) begin : tick")
+
+
+RUNS_MAIN = """
+static uint32_t in[3000], a[60000], b[60000];
+int main(void) {
+    static pair_t t; static runs_t u; uint32_t n, i = 0, na = 0, nb = 0, calls = 0; int more;
+    for (n = 0; n < 3000; n++) in[n] = rnd() & 0xfff;
+    pair_init(&t); pair_reset(&t);
+    do {                                        /* clock by clock */
+        more = 0;
+        if (i < 3000 && I_room(&t.c_i)) { data = in[i++]; I_load(&t.c_i, UNPACK); more = 1; }
+        if (O_has(&t.c_o)) { a[na++] = *O_item(&t.c_o); O_pop(&t.c_o); more = 1; }
+        more |= pair_edge(&t);
+    } while (more || i < 3000);
+    runs_init(&u);
+    for (i = 0, n = 0; n < 200000; n++) {
+        uint32_t busy = SLOW ? n / 50 % 4 + 1 : 1, k;
+        for (k = 0; i < 3000 && k < RI_places(&u.c_i) && rnd() % busy == 0; k++) {
+            data = in[i++]; *RI_place(&u.c_i, k) = UNPACK; }
+        RI_pushed(&u.c_i, k);
+        for (k = 0; k < RO_items(&u.c_o) && (!SLOW || rnd() % (5 - busy) == 0); k++) b[nb++] = *RO_item(&u.c_o, k);
+        RO_popped(&u.c_o, k);
+        calls += runs_run(&u) != 0;
+    }
+    for (n = 0; n < na && n < nb && a[n] == b[n]; n++) ;
+    if (n != na || n != nb) printf("item %u of %u and %u, input %u\\n", n, na, nb, i);
+    fprintf(stderr, "%u %u", na, calls);
+    return 0; }
+"""
+
+
+def run_runs(d, room, edit=lambda t: t, slow=1, buf=1):
+    """(the difference from ``cluster`` for the same input, items, busy calls)"""
+    p, ct = generate(steady(buf), room)
+    rc = {n: next(c for c in p._run_channels.values() if c.item == ct[n].item
+                  and c.capacity == room.get(n, 2 * buf if n == "m" else buf)) for n in "io"}
+    main = RUNS_MAIN.replace("UNPACK", p.types.unpack(ct["i"].item, "data")).replace("SLOW", str(slow))
+    for a, c in ("RI", rc["i"]), ("RO", rc["o"]), ("I", ct["i"]), ("O", ct["o"]):
+        main = re.sub(rf"\b{a}_", c.c_name + "_", main)
+    rnd = DRIVE[:DRIVE.index("int main")] + "static uint32_t data;\n"
+    (d / "m.c").write_text("#include <stdio.h>\n#include <stdlib.h>\n#define ZSP_GFORM_CHECK(c, t) "
+                           "do { if (!(c)) { puts(t); exit(1); } } while (0)\n" + edit(p.text()) + rnd + main)
+    r = subprocess.run(["gcc", "-Wall", "-Werror", "-Wno-unused-function", "-g", "-fsanitize=undefined,address",
+                        "-fno-sanitize-recover=all", "m.c", "-o", "m"], cwd=d, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-3000:]
+    r = subprocess.run([d / "m"], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        return r.stdout + r.stderr, 0, 0
+    return r.stdout, *map(int, r.stderr.split())
+
+
+@pytest.mark.parametrize("room", [{}, dict(i=1, m=1, o=1), dict(i=3, m=5, o=2), dict(i=64, m=64, o=64)])
+def test_runs_give_the_same_items(tmp_path, room):
+    diff, items, _ = run_runs(tmp_path, room)
+    assert not diff and items > 5000
+
+
+def test_a_run_is_long(tmp_path):
+    _, _, small = run_runs(tmp_path, dict(i=1, m=1, o=1), slow=0)
+    diff, items, large = run_runs(tmp_path, dict(i=64, m=64, o=64), slow=0)
+    assert not diff and large * 20 < items < small * 2
+
+
+@pytest.mark.parametrize("old, new", [
+    (r"(/\* take alone \*/\s*while \(.*?\)) && !\(.*\) \{", r"\1) {"),       # tick, which fires with it, is lost
+    (r"(/\* give alone \*/\s*while \(left && \()", r"\1 1 || "),                  # its guard is not asked again
+    (r"t->c_m\.news & 1", "0"),                 # not woken by items
+    (r"t->c_m\.news & 2", "0"),                 # not woken by places
+    (r"if \(d_m\) \{ k_m\+\+; \}", "(void)d_m; k_m++;"),
+])
+def test_planted_error_in_a_run_is_seen(tmp_path, old, new):
+    def edit(t):
+        at = t.index("typedef struct", t.index("pair_edge("))      # only what cluster_runs adds
+        t2, n = re.subn(old, new, t[at:])
+        assert n
+        return t[:at] + t2
+    assert run_runs(tmp_path, dict(i=8, m=8, o=8), edit)[0]
+
+
+def test_runs_refuse():
+    with pytest.raises(ProcError, match="room for 'x'"):
+        generate(steady(), dict(x=4))
+    with pytest.raises(ProcError, match="a channel for 0 items"):
+        generate(steady(), dict(m=0))

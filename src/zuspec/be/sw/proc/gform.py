@@ -21,7 +21,17 @@ unless defined before the text.
 ``item`` may be read without ``has``, but nothing may depend on it: the RTL shows
 what its buffer last held, and the C something else. The C cannot see such a use;
 a comparison finds it if the RTL shows random data there (``RV_IF_POISON``).
+
+``cluster`` gives the same as the RTL in every clock. ``cluster_runs`` gives up the
+clock: a module does all the clocks it can at once, while its neighbours stand still.
+What each module does is what it does in the RTL when ``has`` and ``room`` come at those
+times, so items and order on every channel are those of the RTL *if they do not depend
+on time*. A module that asks ``has`` to choose between inputs, or counts clocks,
+gives one of its possible results. A clock in which one action is alone goes the short way:
+that action's body, again while its guard holds and no other one does. Both are
+asked in each round, so nothing is assumed about which actions exclude each other.
 """
+import contextlib
 import dataclasses as dc
 from typing import Dict, List, Mapping, Sequence, Set, Tuple
 
@@ -36,6 +46,9 @@ HEAD = """\
 #include <string.h>
 #ifndef ZSP_GFORM_CHECK
 #define ZSP_GFORM_CHECK(cond, text) ((void)0)
+#endif
+#ifndef ZSP_ON_PUSH
+#define ZSP_ON_PUSH(channel, item) ((void)0)
 #endif
 """
 
@@ -91,6 +104,63 @@ static inline int {name}_step({params}) {{
     return fired;
 }}
 """
+
+
+_RUN_CHANNEL = """\
+/* {cap} item(s), of one producer and one consumer */
+typedef struct {{
+    {item} q[{size}];
+    uint32_t put, get;          /* items put in and taken out */
+    uint8_t news;               /* 1: items for the consumer, 2: places for the producer */
+}} {name};
+static inline uint32_t {name}_items(const {name} *c) {{ return c->put - c->get; }}
+static inline uint32_t {name}_places(const {name} *c) {{ return {cap}u - (c->put - c->get); }}
+/* the k-th item, and the k-th free place */
+static inline const {item} *{name}_item(const {name} *c, uint32_t k) {{ return &c->q[(c->get + k) & {mask}]; }}
+static inline {item} *{name}_place({name} *c, uint32_t k) {{ return &c->q[(c->put + k) & {mask}]; }}
+/* k places are filled, k items are no longer needed */
+static inline void {name}_pushed({name} *c, uint32_t k) {{ c->put += k; if (k) c->news |= 1; }}
+static inline void {name}_popped({name} *c, uint32_t k) {{ c->get += k; if (k) c->news |= 2; }}
+"""
+
+# RUN_CLOCKS: a module that never waits must not keep the others from running.
+_RUN_MODULE = """\
+typedef struct {{
+{state}
+}} {name}_t;
+static inline void {name}_init({name}_t *s) {{
+    memset(s, 0, sizeof(*s));
+{init}
+{reset}
+}}
+/* as many clocks as an action fires in; returns whether there may be more */
+static int {name}_run({params}) {{
+    {name}_t s0 = *sp, *const s = &s0;
+    uint32_t left = {clocks}u;
+    int fired;
+{ports}
+    (void)s;
+    do {{
+{alone}
+        fired = 0;
+{locals}
+{body}
+{count}
+    }} while (fired && left && --left);
+    *sp = s0;
+{commit}
+    return fired;
+}}
+"""
+RUN_CLOCKS = 65536
+
+
+@dc.dataclass(frozen=True)
+class RunChannel:
+    """The C type of a channel between modules that run many clocks at once."""
+    item: Ty
+    capacity: int
+    c_name: str
 
 
 @dc.dataclass(frozen=True)
@@ -245,6 +315,74 @@ class _Module(StmtEmitter):
                 for n, c in self.copies.items()]
 
 
+def _ring(c) -> int:
+    """Places in the ring: a power of two, as the counters wrap at 2**32."""
+    size = 1
+    while size < c.capacity:
+        size *= 2
+    return size
+
+
+class _RunModule(_Module):
+    """The same, for many clocks in one call: port ``p`` has ``n_p`` items or
+    places, ``k_p`` of them are used, and ``d_p`` says that this clock uses one."""
+
+    def call_text(self, e, emitter):
+        pc = port_call(e)
+        if pc is None:
+            return self.functions.call(e, emitter)
+        self.call_type(e)
+        p = c_ident(pc[0])
+        return f"q_{p}[(i_{p} + k_{p}) & m_{p}]" if pc[1] == "item" else f"(k_{p} < n_{p})"
+
+    def channel_call(self, port, method, args):
+        if not self._in_action:
+            raise ProcError(f"'{port}.{method}' outside an action")
+        load = method == "load"
+        ch, _ = self._port(port, {"get": ("pop",), "put": ("load",)}, method, args, int(load))
+        p = c_ident(port)
+        self.out(f"ZSP_GFORM_CHECK(k_{p} < n_{p}, "
+                 f"\"{'load without room' if load else 'pop without an item'}\");")
+        if load:
+            self.out(f"q_{p}[(i_{p} + k_{p}) & m_{p}] = {self.em.assign(args[0], ch.item)};")
+        self.out(f"d_{p} = 1;")
+
+    def alone(self, s) -> None:
+        """The body of an action, without its guard."""
+        self._in_action = True
+        self._nest(s.body)
+        self._in_action = False
+
+    def flags(self, ports) -> List[str]:
+        return [f"    int d_{c_ident(p)} = 0;" for p in ports]
+
+    def count(self, ports) -> List[str]:
+        """The end of a clock."""
+        lines = []
+        for p in ports:
+            c = c_ident(p)
+            hook = f"ZSP_ON_PUSH(c_{c}, &q_{c}[(i_{c} + k_{c}) & m_{c}]); " if self.ports[p][0] == "put" else ""
+            lines.append(f"    if (d_{c}) {{ {hook}k_{c}++; }}")
+        return lines
+
+
+@contextlib.contextmanager
+def _located(blk):
+    """An error without a place gets that of the block."""
+    try:
+        yield
+    except ProcError as err:
+        if err.loc is None:
+            err.loc = blk.loc
+        raise
+
+
+def _calls(node) -> List[str]:
+    """The ports that are loaded or popped below ``node``, each once."""
+    calls = (port_call(x) for x in walk(node) if isinstance(x, ir.ExprCall))
+    return list(dict.fromkeys(c[0] for c in calls if c and c[1] in ("load", "pop")))
+
+
 class GformProgram:
     """The C text for clusters of G-form modules. ``types`` is
     ``TypeMapper.types`` of ``zuspec-fe-sv``."""
@@ -252,6 +390,7 @@ class GformProgram:
     def __init__(self, types: Mapping[str, ir.DataType]):
         self.types = TypeTable(types)
         self._channels: Dict[Tuple[Ty, int, int], GChannel] = {}
+        self._run_channels: Dict[Tuple[Ty, int], RunChannel] = {}
         self._texts: Dict[str, str] = {}
 
     def channel(self, ch: ir.ItemChannel) -> GChannel:
@@ -288,9 +427,8 @@ class GformProgram:
             move="c->load" if not P else "c->pop" if not G else ready,
             busy=ready if P and G else "0")
 
-    def _module(self, name: str, comp: ir.DataTypeComponent,
-                channels: Mapping[str, GChannel]) -> List[str]:
-        """Adds the C of a module; returns its ports in the order of ``step``."""
+    def _read(self, name: str, comp: ir.DataTypeComponent, channels: Mapping):
+        """The block of a module, its ports, how many registers it declares, and its functions."""
         blocks = comp.proc_blocks
         if len(blocks) != 1 or blocks[0].kind is not ir.ProcKind.STEP:
             raise ProcError(f"'{comp.name}' is not a G-form module: it needs one always_ff "
@@ -310,19 +448,27 @@ class GformProgram:
         n = 0
         while n < len(blk.body) and isinstance(blk.body[n], ir.StmtAnnAssign):
             n += 1
+        return blk, ports, n, functions
+
+    @staticmethod
+    def _first(m: _Module, blk, n: int) -> Tuple[List[str], List[str]]:
+        """Declares the registers; the C of their first values and of the reset."""
+        init = m.registers(blk.body[:n])
+        m.block(blk.reset_body or [])
+        if m.locals or m.copies:
+            raise ProcError("the reset reads what it writes, or has locals")
+        reset, m.lines, m.written = m.lines, [], set()
+        return init, reset
+
+    def _module(self, name: str, comp: ir.DataTypeComponent,
+                channels: Mapping[str, GChannel]) -> List[str]:
+        """Adds the C of a module; returns its ports in the order of ``step``."""
+        blk, ports, n, functions = self._read(name, comp, channels)
         m = _Module(self.types, functions, ports)
-        try:
-            init = m.registers(blk.body[:n])
-            m.block(blk.reset_body or [])
-            if m.locals or m.copies:
-                raise ProcError("the reset reads what it writes, or has locals")
-            reset, m.lines, m.written = m.lines, [], set()
+        with _located(blk):
+            init, reset = self._first(m, blk, n)
             for s in blk.body[n:]:
                 m.action(s)
-        except ProcError as err:
-            if err.loc is None:
-                err.loc = blk.loc
-            raise
         store = self.types.store
         self._texts[name] = functions.text() + "\n" + _MODULE.format(
             name=name, init="\n".join(init), reset="\n".join(reset), body="\n".join(m.lines),
@@ -340,15 +486,7 @@ class GformProgram:
         if name in self._texts:
             raise ProcError(f"two clusters with the name '{name}'")
         ctype = {ch.name: self.channel(ch) for ch in channels}
-        at: Dict[str, Dict[str, str]] = {i: {} for i in modules}
-        for ch in channels:
-            for end in (ch.producer, ch.consumer):
-                if end.is_pins:
-                    continue
-                if end.inst not in at:
-                    raise ProcError(f"channel '{ch.name}' is at '{end.inst}', "
-                                    "which is not a module of this cluster")
-                at[end.inst][end.port] = ch.name
+        at = self._ends(modules, channels)
         fields, init, reset, step, commit = [], [], [], [], []
         for i, comp in modules.items():
             c, f = c_ident(i), f"{name}_{c_ident(i)}"
@@ -380,8 +518,124 @@ class GformProgram:
             f"{nl.join(step)}\n{nl.join(commit)}\n    (void)r;\n"
             f"    return {' | '.join(left) or '0'};\n}}\n")
 
+    @staticmethod
+    def _ends(modules, channels) -> Dict[str, Dict[str, str]]:
+        """For each module: its ports, and the channel at each."""
+        at: Dict[str, Dict[str, str]] = {i: {} for i in modules}
+        for ch in channels:
+            for end in (ch.producer, ch.consumer):
+                if end.is_pins:
+                    continue
+                if end.inst not in at:
+                    raise ProcError(f"channel '{ch.name}' is at '{end.inst}', "
+                                    "which is not a module of this cluster")
+                at[end.inst][end.port] = ch.name
+        return at
+
+    # ---- many clocks at once
+
+    def run_channel(self, item_type: ir.DataType, capacity: int) -> RunChannel:
+        """The C type of a channel in ``cluster_runs``."""
+        ty = self.types.ty(item_type)
+        if capacity < 1:
+            raise ProcError(f"a channel for {capacity} items")
+        key = (ty, capacity)
+        if key not in self._run_channels:
+            item = self.types.store(ty) if ty.struct else f"u{ty.width}"
+            self._run_channels[key] = RunChannel(
+                ty, capacity, f"zsp_rch{len(self._run_channels)}_{item}_x{capacity}")
+        return self._run_channels[key]
+
+    def _run_channel_text(self, c: RunChannel) -> str:
+        size = _ring(c)
+        return _RUN_CHANNEL.format(name=c.c_name, item=self.types.store(c.item), cap=c.capacity,
+                                   size=size, mask=f"{size - 1}u")
+
+    def _run_module(self, name: str, comp: ir.DataTypeComponent,
+                    channels: Mapping[str, RunChannel]) -> List[str]:
+        """Adds the C of a module that runs; returns its ports in the order of ``run``."""
+        blk, ports, n, functions = self._read(name, comp, channels)
+        actions, alone = blk.body[n:], []
+
+        def emitter():
+            m = _RunModule(self.types, functions, ports)
+            return m, self._first(m, blk, n)
+        with _located(blk):
+            m, (init, reset) = emitter()
+            for s in actions:
+                m.action(s)             # refuses what is not a guarded action
+            for s in actions:
+                uses = _calls(s)
+                if not uses:
+                    continue            # nothing to repeat: its state changes, no item moves
+                x, _ = emitter()
+                test = [f"({x.em.true(s.test)})"] + \
+                       [f"!({x.em.true(o.test)})" for o in actions if o is not s]
+                x.alone(s)
+                alone += [f"/* {c_ident(str(s.pragmas['fw_action']))} alone */",
+                          f"while (left && {' && '.join(test)}) {{",
+                          *x.flags(uses), *x.copy_lines(),
+                          *(f"    {d}" for d in x.declarations(" = {0}")),
+                          *x.lines, *x.count(uses), "    left--;", "}"]
+        store, at, commit = self.types.store, [], []
+        for p, (way, ch) in ports.items():
+            c, get = c_ident(p), way == "get"
+            at += [f"{store(ch.item)} *restrict const q_{c} = c_{c}->q;",
+                   f"const uint32_t i_{c} = c_{c}->{way}, m_{c} = {_ring(ch) - 1}u, "
+                   f"n_{c} = {ch.c_name}_{'items' if get else 'places'}(c_{c});",
+                   f"uint32_t k_{c} = 0;"]
+            commit.append(f"{ch.c_name}_{'popped' if get else 'pushed'}(c_{c}, k_{c});")
+        pad = lambda lines, k: "\n".join(" " * k + x for x in lines)
+        self._texts[name] = functions.text() + "\n" + _RUN_MODULE.format(
+            name=name, clocks=RUN_CLOCKS, init="\n".join(init), reset="\n".join(reset),
+            state="\n".join(f"    {store(t)} {c};" for t, c in m.state) or "    uint8_t none;",
+            params=", ".join([f"{name}_t *sp", *(f"{ch.c_name} *c_{c_ident(p)}"
+                                                 for p, (_, ch) in ports.items())]),
+            ports=pad(at, 4), alone=pad(alone, 8), commit=pad(commit, 4),
+            locals=pad([*m.flags(ports), *m.copy_lines(),
+                        *(f"    {d}" for d in m.declarations(" = {0}"))], 4),
+            body=pad(m.lines, 4), count=pad(m.count(ports), 4))
+        return list(ports)
+
+    def cluster_runs(self, name: str, modules: Mapping[str, ir.DataTypeComponent],
+                     channels: Sequence[ir.ItemChannel], room: Mapping[str, int] = {}) -> None:
+        """Adds ``<name>_t`` with ``<name>_init`` (state after the reset) and
+        ``<name>_run`` for the modules and channels, named as in ``cluster``.
+        ``room``: the size of a channel, if not the RTL's; a long run needs much."""
+        if name in self._texts:
+            raise ProcError(f"two clusters with the name '{name}'")
+        for n in set(room) - {ch.name for ch in channels}:
+            raise ProcError(f"room for '{n}', which is not a channel")
+        ctype = {ch.name: self.run_channel(ch.item_type, room.get(ch.name, ch.capacity))
+                 for ch in channels}
+        fields, init, step, left = [], [], [], []
+        for i, ends in self._ends(modules, channels).items():
+            c, f = c_ident(i), f"{name}_{c_ident(i)}"
+            ports = self._run_module(f, modules[i], {p: ctype[n] for p, n in ends.items()})
+            args = "".join(f", &t->c_{c_ident(ends[p])}" for p in ports)
+            fields += [f"    {f}_t m_{c};", f"    uint8_t awake_{c};"]
+            init.append(f"    {f}_init(&t->m_{c}); t->awake_{c} = 1;")
+            news = [(f"t->c_{c_ident(ch.name)}.news", bit) for ch in channels
+                    for bit, e in ((1, ch.consumer), (2, ch.producer))
+                    if not e.is_pins and e.inst == i]
+            step += [f"    if (t->awake_{c}{''.join(f' || ({x} & {b})' for x, b in news)}) {{",
+                     *(f"        {x} &= {3 - b};" for x, b in news),
+                     f"        t->awake_{c} = (uint8_t){f}_run(&t->m_{c}{args});", "    }"]
+            left += [f"t->awake_{c}", *(f"({x} & {b})" for x, b in news)]
+        fields += [f"    {ctype[ch.name].c_name} c_{c_ident(ch.name)};" for ch in channels]
+        nl = "\n"
+        self._texts[name] = (
+            f"typedef struct {{\n{nl.join(fields)}\n}} {name}_t;\n"
+            f"static inline void {name}_init({name}_t *t) {{\n    memset(t, 0, sizeof(*t));\n"
+            f"{nl.join(init)}\n}}\n"
+            f"/* Each module that has something to do runs once. Returns 0 if another call\n"
+            f"   changes nothing, unless items or places come at the pins before it. */\n"
+            f"static inline int {name}_run({name}_t *t) {{\n{nl.join(step)}\n"
+            f"    return {' | '.join(left) or '0'};\n}}\n")
+
     def text(self) -> str:
         """The whole C file."""
         return "\n".join([HEAD, PRELUDE, self.types.declarations(),
                           *map(self._channel_text, self._channels.values()),
+                          *map(self._run_channel_text, self._run_channels.values()),
                           *self._texts.values()])

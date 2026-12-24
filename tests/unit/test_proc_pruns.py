@@ -119,7 +119,7 @@ endmodule
 """, ["i0"], ["o0"])
 
 
-def generate(src, room, bind=None):
+def generate(src, room, bind=None, simulation=False):
     c = pyslang.ast.Compilation()
     head = RV_IF.replace("endpackage", "  typedef struct packed { bit id; bit last; logic [7:0] v; } beat_t;\nendpackage")
     c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(head + p.BOARD + src, pyslang.SourceManager(), "m.sv"))
@@ -127,7 +127,7 @@ def generate(src, room, bind=None):
     assert not errors, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errors)
     top = next(t for t in c.getRoot().topInstances if t.name == "top")
     types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
-    cm = ChannelMapper(types.map_type)
+    cm = ChannelMapper(types.map_type, simulation=simulation)
     chans = cm.map(top)
     assert chans is not None, [str(e) for e in cm.reporter.errors]
     comps = {}
@@ -143,9 +143,9 @@ def generate(src, room, bind=None):
     return prog, {ch.name: prog.run_channel(ch.item_type, room.get(ch.name, ch.capacity)) for ch in chans}
 
 
-def run(d, src, inputs, room=1, slow=True, edit=lambda t: t, bind=None, values=""):
+def run(d, src, inputs, room=1, slow=True, edit=lambda t: t, bind=None, values="", simulation=False):
     """({pin: its items}, busy calls) for ``inputs``, {pin: items as numbers}."""
-    prog, ct = generate(src, room, bind)
+    prog, ct = generate(src, room, bind, simulation)
     outs = [n for n in ct if re.fullmatch(r"o\d", n)]
     text, take, give = [], [], []
     for n, items in inputs.items():
@@ -314,3 +314,26 @@ endmodule
     text = f"t.{names['u.who']} = 5; t.{names['u.base']}.a = 100; t.{names['t.who']} = 128;"
     got, _ = run(tmp_path, src, {"i0": [v << 4 for v in (10, 3, 4, 0, 20, 0)]}, room, values=text)
     assert got["o0"] == [v ^ 128 for v in (115, 5, 4, 0, 9, 125, 0, 9)]
+
+
+@pytest.mark.parametrize("room", [1, 64])
+@pytest.mark.parametrize("slow", [True, False])
+def test_idle_ends(tmp_path, room, slow):
+    """A model takes the place of one maker, does its work inside, and leaves its
+    ends of the shared channels unused: the arbiter serves the other maker alone."""
+    top = TOP.replace("make #(.ID(1)) m1 (.clk, .rst, .i(i1), .o(b));", "model m1 (.clk, .rst, .i(i1), .req(b), .ans(back), .o(o1));")
+    top = top.replace(".y(o1)", ".y(back)").replace("@PINS@", "  rv_if #(.T(bit [7:0])) back (.*);\n@PINS@")
+    src = pins(MAKE + MERGE + SPLIT + """
+module first (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o);
+  import tp::*;
+  always begin desc_t d; i.get(d); o.put(d.a); end
+endmodule
+module model (input logic clk, input logic rst, rv_if.cons i, rv_if.prod req, rv_if.cons ans, rv_if.prod o);
+  first f (.clk, .rst, .i(i), .o(o));
+endmodule
+""" + top, ["i0", "i1"], ["o0", "o1"])
+    prog, ct = generate(src, room, simulation=True)
+    assert {"b", "back"} <= set(ct)
+    assert "awake_m1_f" in prog.text() and not re.search(r"awake_m1\b", prog.text())
+    got, _ = run(tmp_path, src, PINS, room, slow, simulation=True)
+    assert got == {"o0": WANT["o0"], "o1": [a for a, _ in INPUTS["i1"]]}

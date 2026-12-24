@@ -98,11 +98,12 @@ def pins(src, ins, outs):
 MIXED = pins(MAKE + MERGE + SPLIT + TOP, ["i0", "i1"], ["o0", "o1"])
 
 
-def alone(body):
+def alone(body, extra=""):
     """The module of the P-form tests with the process ``body``, at the pins."""
     return pins(f"""
 module eng (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o);
   import tp::*;
+{extra}
   always begin
 {body}
   end
@@ -112,15 +113,16 @@ module top (input bit clk, input bit rst, @PORTS@);
   rv_if #(.T(desc_t), .PUT_TASK(0)) i0 (.*);
   rv_if #(.T(logic [7:0]), .GET_TASK(0)) o0 (.*);
 @PINS@
+  board score (.clk);
   eng u (.clk, .rst, .i(i0), .o(o0));
 endmodule
 """, ["i0"], ["o0"])
 
 
-def generate(src, room):
+def generate(src, room, bind=None):
     c = pyslang.ast.Compilation()
     head = RV_IF.replace("endpackage", "  typedef struct packed { bit id; bit last; logic [7:0] v; } beat_t;\nendpackage")
-    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(head + src, pyslang.SourceManager(), "m.sv"))
+    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(head + p.BOARD + src, pyslang.SourceManager(), "m.sv"))
     errors = [d for d in c.getAllDiagnostics() if d.isError()]
     assert not errors, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errors)
     top = next(t for t in c.getRoot().topInstances if t.name == "top")
@@ -135,13 +137,15 @@ def generate(src, room):
         assert comps[name] is not None, [str(e) for e in mm.reporter.errors]
     prog = GformProgram(types.types)
     room = {ch.name: room for ch in chans} if isinstance(room, int) else room
+    if bind is not None:
+        prog.objects.bind("board", **bind)
     prog.cluster_runs("sys", comps, chans, room)
     return prog, {ch.name: prog.run_channel(ch.item_type, room.get(ch.name, ch.capacity)) for ch in chans}
 
 
-def run(d, src, inputs, room=1, slow=True, edit=lambda t: t):
+def run(d, src, inputs, room=1, slow=True, edit=lambda t: t, bind=None):
     """({pin: its items}, busy calls) for ``inputs``, {pin: items as numbers}."""
-    prog, ct = generate(src, room)
+    prog, ct = generate(src, room, bind)
     outs = [n for n in ct if re.fullmatch(r"o\d", n)]
     text, take, give = [], [], []
     for n, items in inputs.items():
@@ -159,7 +163,7 @@ def run(d, src, inputs, room=1, slow=True, edit=lambda t: t):
         edit(prog.text()), *text, f"#define WHEN ({int(not slow)} || rand() % 3)",
         # plenty and little input in turns: a module must also wake after a long wait
         "#define COMES (n / 64 % 2 ? WHEN : WHEN && rand() % 8 == 0)" if slow else "#define COMES 1",
-        "int main(void) { static sys_t t; uint32_t n, k, calls = 0; sys_init(&t);",
+        "int main(void) { static sys_t t; uint32_t n, k, calls = 0; sys_init(&t);", p.set_objects(prog),
         "for (n = 0; n < 100000; n++) {", *take, *give, "calls += sys_run(&t) != 0; }",
         'fprintf(stderr, "%u", calls); return 0; }']))
     r = subprocess.run(["gcc", "-Wall", "-Werror", "-Wno-unused-function", "-g", "-fsanitize=undefined,address",
@@ -257,3 +261,35 @@ module ring (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o);
   import tp::*;
   always begin desc_t t; i.get(t); o.put(t); end
 endmodule""", 1)
+
+
+@pytest.mark.parametrize("room", [1, 3, 64])
+@pytest.mark.parametrize("slow", [True, False])
+def test_object(tmp_path, room, slow):
+    want, calls = p.object_model(p.OBJECT_ITEMS)
+    src = alone(p.OBJECT, p.OBJECT_FUNC)
+    got, _ = run(tmp_path, src, {"i0": [a << 4 | n for a, n in p.OBJECT_ITEMS]}, room, slow, bind=p.board(tmp_path))
+    assert got == {"o0": want}
+    assert p.log(tmp_path) == calls
+
+
+def test_a_waiting_task_keeps_the_module_awake(tmp_path):
+    """No channel changes while a task waits: the caller must know that there
+    is something left to do, and the module must run without news."""
+    src = alone("    desc_t d; bit [31:0] t; i.get(d); score.pause(int'(d.a), t); o.put(8'(t));")
+    n = len(p.OBJECT_ITEMS)
+    got, calls = run(tmp_path, src, {"i0": [a << 4 for a, _ in p.OBJECT_ITEMS]}, 64, False, bind=p.board(tmp_path))
+    assert got == {"o0": [a + 1 & 255 for a, _ in p.OBJECT_ITEMS]}
+    assert 4 * n <= calls <= 5 * n + 2
+
+
+def test_object_in_a_run(tmp_path):
+    body = p.OBJECT_LOOP.replace("[7:0] n, v; i.get(n)", "[7:0] n, v; desc_t d; i.get(d); n = d.a").replace(
+        "i.get(v)", "i.get(d); v = d.a")
+    vs = [k * 37 % 256 for k in range(40)]
+    for room in (1, 64):
+        prog, _ = generate(alone(body), room, p.board(tmp_path))
+        assert ("sys_u_run0" in prog.text()) == (room == 64)
+        got, _ = run(tmp_path, alone(body), {"i0": [v << 4 for v in (40, *vs)]}, room, bind=p.board(tmp_path))
+        assert got == {"o0": [(v & 15) - (v & 8) * 2 & 255 for v in vs]}
+        assert p.log(tmp_path) == [x for v in vs for x in (f"add {v}", f"low {v}")]

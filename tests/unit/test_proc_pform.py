@@ -66,9 +66,60 @@ int main(int c, char **v) {
     return 0; }
 """
 
+#: An object above the module, for simulation only. The C is not made from the
+#: bodies, which are empty here.
+BOARD = """
+interface board (input logic clk);
+  int now;
+  tp::desc_t last;
+  function automatic void add(input bit [7:0] by); endfunction
+  function automatic bit signed [3:0] low(input bit signed [7:0] v); return 0; endfunction
+  function automatic tp::desc_t swap(input tp::desc_t d); return d; endfunction
+  function automatic void split(input bit [7:0] v, output bit [3:0] hi, output bit [7:0] lo); endfunction
+  function automatic bit both(output bit v); return 0; endfunction
+  task automatic pause(input int until_, output bit [31:0] at); endtask
+endinterface
+"""
+#: The user's C for it. Each call is a line in the file ``log``; ``now`` is one
+#: more at each look, and a pause ends when it has been asked ``PAUSE`` times.
+BOARD_H = """
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#define PAUSE 5
+typedef struct { uint32_t now, last, until; } board_t;
+static FILE *board_log;
+#define LOG(...) (board_log = board_log ? board_log : fopen("@LOG@", "w"), fprintf(board_log, __VA_ARGS__))
+static inline uint32_t board_now(board_t *o) { LOG("now\\n"); return ++o->now; }
+static inline uint16_t board_last(board_t *o) { LOG("last\\n"); return o->last; }
+static inline void board_add(board_t *o, uint8_t by) { (void)o; LOG("add %u\\n", by); }
+static inline uint8_t board_low(board_t *o, uint8_t v) { (void)o; LOG("low %u\\n", v); return v & 15; }
+static inline uint16_t board_swap(board_t *o, uint16_t d) {      /* {a, n} -> {n, a} */
+    LOG("swap %u\\n", d); return o->last = (d << 8 | d >> 4) & 0xfff; }
+static inline void board_split(board_t *o, uint8_t v, uint8_t *hi, uint8_t *lo) {
+    (void)o; LOG("split %u\\n", v); *hi = v >> 4; *lo = v & 15; }
+static inline int board_pause(board_t *o, uint64_t *state, uint32_t until, uint32_t *at) {
+    if (!*state) { LOG("pause %u\\n", until); o->until = until; }
+    if (o->until != until) abort();
+    if (++*state < PAUSE) return 0;
+    LOG("over\\n"); *at = until + 1; return 1; }
+"""
 
-def generate(body, ti="logic [7:0]", to="logic [7:0]", caps=(1, 1), extra=""):
-    """The program for a module with the always body ``body``."""
+
+def board(d):
+    """Writes the C of the object to the folder ``d``: how to bind it."""
+    (d / "board.h").write_text(BOARD_H.replace("@LOG@", str(d / "log")))
+    return dict(c_type="board_t", header="board.h", prefix="board")
+
+
+def set_objects(prog):
+    """C statements that give each pointer an object of its own."""
+    return " ".join(f"{{ static board_t b; {p} = &b; }}" for p in prog.objects.pointers.values())
+
+
+def generate(body, ti="logic [7:0]", to="logic [7:0]", caps=(1, 1), extra="", bind=None):
+    """The program for a module with the always body ``body``, which can call
+    the object ``score``; ``bind``: the C for it."""
     src = f"""
 module eng (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o);
   import tp::*;
@@ -81,11 +132,12 @@ module top (input logic clk, input logic rst);
   import tp::*;
   rv_if #(.T({ti})) a (.clk(clk), .rst(rst));
   rv_if #(.T({to})) b (.clk(clk), .rst(rst));
+  board score (.clk(clk));
   eng u (.clk(clk), .rst(rst), .i(a.cons), .o(b.prod));
 endmodule
 """
     c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
-    for text, name in ((RV_IF, "rv_if.sv"), (src, "m.sv")):
+    for text, name in ((RV_IF + BOARD, "rv_if.sv"), (src, "m.sv")):
         c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(text, sm, name))
     errs = [d for d in c.getAllDiagnostics() if d.isError()]
     assert not errs, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errs)
@@ -96,6 +148,8 @@ endmodule
     assert comp is not None, [str(e) for e in mm.reporter.errors]
     p = PformProgram(types.types)
     chans = {e.name: p.channel(e.api_params["T"], n) for e, n in zip(comp.api_endpoints, caps)}
+    if bind is not None:
+        p.objects.bind("board", **bind)
     p.process("eng", comp, chans)
     return p, chans
 
@@ -108,6 +162,7 @@ def run(tmp_path, items, *args, **kw):
     if ch["o"].item.struct:
         pack = p.types.pack(ch["o"].item, "v")
     text = p.text() + f"#define FROM(v) {unpack}\n#define TO(v) {pack}\n" + MAIN
+    text = text.replace("argn = c;", set_objects(p) + " argn = c;")
     for name, c in (("IN", ch["i"]), ("OUT", ch["o"])):
         text = text.replace(f"{name}_p", f"{c.c_name}_p").replace(f"static {name} ", f"static {c.c_name} ")
     (tmp_path / "m.c").write_text(text)
@@ -400,3 +455,125 @@ def test_functions_refused_with_position(func, line, text):
 def test_channel_without_room_is_refused():
     with pytest.raises(ProcError, match="holds no item"):
         generate("logic [7:0] n; i.get(n); o.put(n);", caps=(0, 1))
+
+
+def log(d):
+    return (d / "log").read_text().splitlines()
+
+
+OBJECT = """
+    desc_t d, e; bit [31:0] t; logic [7:0] v;
+    i.get(d);
+    score.add(d.a + 8'd1);
+    e = score.swap(d);
+    o.put(e.a);
+    e.a = 0;
+    e = score.last;
+    o.put(8'(e.n));
+    score.pause(score.now + 2, t);
+    o.put(8'(t));
+    score.split(d.a, e.n, v);
+    o.put({e.n, v[3:0]} ^ 8'hff);
+    o.put(8'(score.low(d.a)));
+    o.put(8'(half(d)));"""
+OBJECT_FUNC = """
+  function automatic logic signed [7:0] half(desc_t d);
+    return score.low(d.a + 8'd1) * 8'sd3;
+  endfunction"""
+
+
+def object_model(items):
+    """(what the module sends, the calls)"""
+    def low(v):
+        return (v & 15) - (v & 8) * 2
+    out, calls = [], []
+    for k, (a, n) in enumerate(items):
+        d, b = a << 4 | n, a + 1 & 255
+        s = (d << 8 | d >> 4) & 0xfff
+        out += [s >> 4, s & 15, k + 1 + 2 + 1, a ^ 255, low(a) & 255, low(b) * 3 & 255]
+        calls += [f"add {b}", f"swap {d}", "last", "now", f"pause {k + 3}", "over", f"split {a}",
+                  f"low {a}", f"low {b}"]
+    return out, calls
+
+
+OBJECT_ITEMS = [(a, n) for a in (0, 0x35, 0x9c, 0xff) for n in (0, 6, 15)]
+
+
+@pytest.mark.parametrize("caps", [(1, 1), (3, 8)])
+def test_object(tmp_path, caps):
+    """All kinds of calls: each is done once and in the order of the source,
+    also where a put after it has to wait."""
+    want, calls = object_model(OBJECT_ITEMS)
+    assert run(tmp_path, [a << 4 | n for a, n in OBJECT_ITEMS], OBJECT, "desc_t", caps=caps,
+               extra=OBJECT_FUNC, bind=board(tmp_path)) == want
+    assert log(tmp_path) == calls
+
+
+@pytest.mark.parametrize("expr, want", [
+    ("score.low(n) + score.low(8'd3)", lambda v: v + 3),
+    ("-score.low(n)", lambda v: -v),
+    ("8'(score.low(n)) * 8'd3", lambda v: v * 3),
+    ("score.low(n) / 4'sd3", lambda v: abs(v) // 3 * (1 if v > 0 else -1)),
+    ("8'd100 / 8'(score.low(n) | 4'sd1)", lambda v: 100 // ((v | 1) & 255)),
+    ("8'd100 % 8'(score.low(n) | 4'sd1)", lambda v: 100 % ((v | 1) & 255)),
+    ("8'd129 >> score.low(n)", lambda v: 129 >> (v & 15)),
+    ("8'd3 << score.low(n)", lambda v: 3 << (v & 15)),
+    ("{2{score.low(n)}}", lambda v: (v & 15) * 17),
+    ("{score.low(n), 1'b1}", lambda v: (v & 15) * 2 + 1),
+    ("8'(^score.low(n)) + 8'd4", lambda v: bin(v & 15).count("1") % 2 + 4),
+    ("8'(&score.low(n))", lambda v: v == -1),
+    ("score.low(n) < 0 ? 8'd7 : 8'd9", lambda v: 7 if v < 0 else 9),
+])
+def test_a_call_in_an_expression_is_done_once(tmp_path, expr, want):
+    items = [0, 3, 5, 0x18, 0x2d, 0xff]
+    got = run(tmp_path, items, f"logic [7:0] n;\n i.get(n);\n o.put({expr});", bind=board(tmp_path))
+    assert got == [want((v & 15) - (v & 8) * 2) & 255 for v in items]
+    assert [c for c in log(tmp_path) if c != "low 3"] == [f"low {v}" for v in items if v != 3]
+    assert log(tmp_path).count("low 3") == 1 + expr.count("low(8'd3)") * len(items)
+
+
+OBJECT_LOOP = """
+    logic [7:0] n, v; i.get(n);
+    while (n != 0) begin
+      i.get(v);
+      score.add(v);
+      o.put(8'(score.low(v)));
+      n--;
+    end"""
+
+
+@pytest.mark.parametrize("caps, is_run", [((1, 1), False), ((8, 8), True), ((64, 5), True)])
+def test_object_in_a_run(tmp_path, caps, is_run):
+    items, want, calls = [], [], []
+    for n in (1, 30, 0, 7):
+        vs = [(n * 37 + k * 11) % 256 for k in range(n)]
+        items += [n, *vs]
+        for v in vs:
+            want.append((v & 15) - (v & 8) * 2 & 255)
+            calls += [f"add {v}", f"low {v}"]
+    p, _ = generate(OBJECT_LOOP, caps=caps, bind=board(tmp_path))
+    assert ("eng_run0" in p.text()) == is_run
+    assert run(tmp_path, items, OBJECT_LOOP, caps=caps, bind=board(tmp_path)) == want
+    assert log(tmp_path) == calls
+
+
+def test_no_run_with_a_task_of_an_object(tmp_path):
+    body = """
+    logic [7:0] n; bit [31:0] t; i.get(n);
+    while (n != 0) begin score.pause(int'(n), t); o.put(8'(t)); n--; end"""
+    p, _ = generate(body, caps=(8, 8), bind=board(tmp_path))
+    assert p.loops[0].why and "eng_run0" not in p.text()
+    assert run(tmp_path, [3, 1], body, caps=(8, 8), bind=board(tmp_path)) == [4, 3, 2, 2]
+
+
+@pytest.mark.parametrize("call, bind, text", [
+    ("score.add(n);", None, "no C is bound to the interface 'board'"),
+    ("score.add(n);", dict(c_type="board_t", functions={"low": "f"}), "'score.add': the binding of 'board' has no C function"),
+    ("n = 8'(score.low(n));", dict(c_type="board_t", functions={"add": "f"}), "'score.low': the binding"),
+    ("begin bit b; b = 0; n[0] = score.both(b); end", dict(c_type="board_t", prefix="b"), "a result and an output"),
+])
+def test_object_refused_with_position(call, bind, text):
+    with pytest.raises(ProcError) as e:
+        generate(f"logic [7:0] n;\n i.get(n);\n {call}\n o.put(n);", bind=bind)
+    assert text in str(e.value)
+    assert str(e.value).startswith("m.sv:8:"), str(e.value)

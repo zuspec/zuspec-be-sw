@@ -8,6 +8,7 @@ import pytest
 
 pyslang = pytest.importorskip("pyslang")
 pytest.importorskip("zuspec.fe.sv")
+import test_proc_pform as p_form
 from zuspec.be.sw.proc import GformProgram, ProcError
 from zuspec.fe.sv.channel_mapper import ChannelMapper
 from zuspec.fe.sv.config import SVToZuspecConfig
@@ -136,9 +137,9 @@ int main(void) {
 PRINT = """printf("%d %d%d%d%d %d %d\\n", i_ready, i_has, m_has, m_room, o_room, o_valid, o_valid ? o_data : 0);"""
 
 
-def generate(src, room=None):
+def generate(src, room=None, bind=None):
     c = pyslang.ast.Compilation()
-    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(RV_IF + src, pyslang.SourceManager(), "m.sv"))
+    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(RV_IF + p_form.BOARD + src, pyslang.SourceManager(), "m.sv"))
     errors = [d for d in c.getAllDiagnostics() if d.isError()]
     assert not errors, [str(d.code) for d in errors]
     top = next(t for t in c.getRoot().topInstances if t.name == "top")
@@ -152,6 +153,8 @@ def generate(src, room=None):
         comps[name] = mm.map(m)
         assert comps[name] is not None, [str(e) for e in mm.reporter.errors]
     p = GformProgram(types.types)
+    if bind is not None:
+        p.objects.bind("board", **bind)
     p.cluster("pair", comps, chans)
     ct = {ch.name: p.channel(ch) for ch in chans}
     if room is not None:
@@ -159,8 +162,8 @@ def generate(src, room=None):
     return p, ct
 
 
-def run_c(d, src, edit=lambda t: t):
-    p, ct = generate(src)
+def run_c(d, src, edit=lambda t: t, bind=None):
+    p, ct = generate(src, bind=bind)
     i, m, o = (ct[n].c_name for n in "imo")
     text = edit(p.text())
     show = f"""
@@ -172,7 +175,7 @@ def run_c(d, src, edit=lambda t: t):
         if (i_ready && VALID) {{ {i}_load(&t.c_i, {p.types.unpack(ct['i'].item, 'data')}); more = 1; }}
         if (o_valid && ready) {{ {o}_pop(&t.c_o); more = 1; }}
         if (more) more = pair_edge(&t); else slept++;"""
-    main = DRIVE.replace("INIT", "static pair_t t; int more = 1, slept = 0; pair_init(&t);") \
+    main = DRIVE.replace("INIT", "static pair_t t; int more = 1, slept = 0; pair_init(&t); " + p_form.set_objects(p)) \
         .replace("SHOW", show + " int offered = valid;").replace("EDGE", edge.replace("VALID", "offered")) \
         .replace("return 0; }", 'fprintf(stderr, "%d", slept); return 0; }')
     (d / "m.c").write_text('#include <stdio.h>\n#include <stdlib.h>\n#define ZSP_GFORM_CHECK(c, t) '
@@ -246,7 +249,7 @@ def test_refused_with_position(old, new, text):
     with pytest.raises(ProcError, match=re.escape(text)) as e:
         generate(src)
     assert e.value.loc is not None
-    line = (RV_IF + src).splitlines()[e.value.loc.line - 1]
+    line = (RV_IF + p_form.BOARD + src).splitlines()[e.value.loc.line - 1]
     # The reset has the position of its always_ff.
     assert new in line or "reset" in text and "always_ff" in line
 
@@ -306,12 +309,13 @@ int main(void) {
 """
 
 
-def run_runs(d, room, edit=lambda t: t, slow=1, buf=1, design=DESIGN):
+def run_runs(d, room, edit=lambda t: t, slow=1, buf=1, design=DESIGN, bind=None):
     """(the difference from ``cluster`` for the same input, items, busy calls)"""
-    p, ct = generate(steady(buf, design), room)
+    p, ct = generate(steady(buf, design), room, bind)
     rc = {n: next(c for c in p._run_channels.values() if c.item == ct[n].item
                   and c.capacity == room.get(n, 2 * buf if n == "m" else buf)) for n in "io"}
-    main = RUNS_MAIN.replace("UNPACK", p.types.unpack(ct["i"].item, "data")).replace("SLOW", str(slow))
+    main = RUNS_MAIN.replace("UNPACK", p.types.unpack(ct["i"].item, "data")).replace("SLOW", str(slow)).replace(
+        "pair_init(&t);", p_form.set_objects(p) + " pair_init(&t);")
     for a, c in ("RI", rc["i"]), ("RO", rc["o"]), ("I", ct["i"]), ("O", ct["o"]):
         main = re.sub(rf"\b{a}_", c.c_name + "_", main)
     rnd = DRIVE[:DRIVE.index("int main")] + "static uint32_t data;\n"
@@ -421,7 +425,7 @@ def test_runs_refuse_what_depends_on_time(edits, text, line):
     with pytest.raises(ProcError, match=re.escape(text)) as e:
         generate(src, {})
     assert "(* fw_choice *)" in str(e.value)
-    assert line in (RV_IF + src).splitlines()[e.value.loc.line - 1]
+    assert line in (RV_IF + p_form.BOARD + src).splitlines()[e.value.loc.line - 1]
     generate(src)                               # clock by clock there is nothing to refuse
     for m in "first", "second":
         src = src.replace(f"module {m} ", f"(* fw_choice *) module {m} ")
@@ -469,3 +473,44 @@ def test_a_module_in_levels_gives_the_same(tmp_path):
 def test_two_names_that_are_one_in_c():
     with pytest.raises(ProcError, match="'f.g' and 'f_g' have the same name in C"):
         GformProgram._ends({"f.g": None, "f_g": None}, [])
+
+
+#: Calls that cancel out: the results are those of DESIGN.
+OBJECT = edited(DESIGN, ("  first f (", "  board score (.clk);\n  first f ("),
+                ("^ 8'h1d;", "^ 8'h1d ^ 8'(score.low(v)) ^ 8'(signed'(v[3:0]));"),
+                ("sum <= sum + m.item.a;", "begin bit signed [3:0] s; s = m.item.a[3:0]; sum <= sum + m.item.a - 8'(score.low(m.item.a)) + 8'(s); end\n"
+                 "        score.add(m.item.a);"))
+
+
+def test_an_object_in_an_action(tmp_path):
+    """In every clock as without the object."""
+    want = run_c(tmp_path, DESIGN.replace("@B@", "1"))
+    assert run_c(tmp_path, OBJECT.replace("@B@", "1"), bind=p_form.board(tmp_path)) == want
+
+
+@pytest.mark.parametrize("room", [{}, dict(i=64, m=64, o=64)])
+def test_an_object_in_runs(tmp_path, room):
+    """``runs`` makes the same calls as ``cluster`` before it, once per item."""
+    diff, items, _ = run_runs(tmp_path, room, design=OBJECT, bind=p_form.board(tmp_path))
+    assert not diff and items > 5000
+    adds = [x for x in p_form.log(tmp_path) if x.startswith("add")]
+    assert len(adds) == 2 * items and adds[:items] == adds[items:]
+
+
+@pytest.mark.parametrize("old, new, text", [
+    ("if (m.has && !full) begin", "if (m.has && !full && score.now > 3) begin", "a call of an object in the guard"),
+    ("if (run && left == 0) begin", "if (run && twist(8'(left)) == twist(8'd0)) begin", "a call of an object in the guard"),
+    ("        score.add(m.item.a);", "        begin bit [31:0] at; score.pause(3, at); end", "'score.pause' is a task"),
+])
+def test_object_refused(tmp_path, old, new, text):
+    src = edited(OBJECT.replace("@B@", "1"), (old, new))
+    with pytest.raises(ProcError, match=re.escape(text)) as e:
+        generate(src, bind=p_form.board(tmp_path))
+    assert new.strip() in (RV_IF + p_form.BOARD + src).splitlines()[e.value.loc.line - 1]
+
+
+def test_object_behind_a_wire_is_refused_in_a_guard(tmp_path):
+    src = edited(OBJECT.replace("@B@", "1"), ("sum[3:0] + cnt;", "sum[3:0] + cnt + score.low(sum);"),
+                 ("if (full && o.room) begin", "if (full && o.room && low != 4'd3) begin"))
+    with pytest.raises(ProcError, match="a call of an object in the guard"):
+        generate(src, bind=p_form.board(tmp_path))

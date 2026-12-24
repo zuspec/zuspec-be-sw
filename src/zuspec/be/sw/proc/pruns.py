@@ -12,20 +12,20 @@ Such a module needs no ``(* fw_choice *)``: it sees its channels only through
 ``get`` and ``put``, so its result cannot depend on when items arrive. What an
 object gives can depend on it; its C has to care for that.
 """
-from typing import Callable, List, Mapping, Tuple
+from typing import Callable, Dict, List, Mapping, Tuple
 
 import zuspec.ir.core as ir
 
 from .pform import Loop as RunLoop
 from .pform import _channel, _Process, _Run
 from .objects import Objects
-from .stmts import Functions, ports_of
+from .stmts import Functions, inputs_of, ports_of
 from .types import ProcError, TypeTable, c_ident
 
 _MODULE = """\
 typedef struct {{
     uint32_t at;                /* where the process goes on, 0: it starts */
-{locals}
+{inputs}{locals}
 }} {name}_t;
 static inline void {name}_init({name}_t *l) {{ memset(l, 0, sizeof(*l)); }}
 {runs}/* goes on until it has to wait. Returns 0 if it can do no more then, 1 if it
@@ -104,9 +104,9 @@ class _ClusterProcess(_Process):
 
 
 def process_run(name: str, comp: ir.DataTypeComponent, types: TypeTable, channels: Mapping[str, tuple],
-                ring: Callable, objects: Objects) -> Tuple[List[str], str, List[RunLoop]]:
-    """(the ports in the order of ``<name>_run``, the C, its loops) of the P-form
-    module ``comp``. ``ring(channel)`` is the number of places in the ring,
+                ring: Callable, objects: Objects) -> Tuple[List[str], str, List[RunLoop], Dict[str, str]]:
+    """(the ports in the order of ``<name>_run``, the C, its loops, its plain
+    inputs: name -> member of ``<name>_t``) of the P-form module ``comp``. ``ring(channel)`` is the number of places in the ring,
     ``objects`` has the C of the objects it calls."""
     blocks = comp.proc_blocks
     if len(blocks) != 1:
@@ -115,6 +115,9 @@ def process_run(name: str, comp: ir.DataTypeComponent, types: TypeTable, channel
     ports = ports_of(types, comp, channels)
     functions = Functions(types, comp.proc_funcs, f"{name}_fn", objects.of(comp))
     p = _ClusterProcess(name, types, functions, ports, ring)
+    members = inputs_of(types, comp)
+    p.inputs = inputs_of(types, comp, "l->")
+    p._c_names |= {c for _, c in members.values()}      # in the same struct as the locals
     try:
         p.list(blocks[0].body, top=True)
     except ProcError as err:
@@ -124,4 +127,7 @@ def process_run(name: str, comp: ir.DataTypeComponent, types: TypeTable, channel
     return list(ports), functions.text() + "\n" + _MODULE.format(
         name=name, params=_params(f"{name}_t", ports, ports), body="\n".join(p.lines),
         runs="".join(f"{x}\n" for x in p.runs),
-        locals="\n".join(f"    {d}" for d in p.declarations())), p.loops
+        inputs="".join(f"    {types.declare(t, c)};      /* input: set it after init */\n"
+                       for t, c in members.values()),
+        locals="\n".join(f"    {d}" for d in p.declarations())), p.loops, {
+            n: c for n, (_, c) in members.items()}

@@ -423,6 +423,10 @@ class GformProgram:
         self._texts: Dict[str, str] = {}
         #: The innermost loops that wait, of all P-form modules in ``cluster_runs``.
         self.loops: List[RunLoop] = []
+        #: For each cluster of ``cluster_runs`` the plain inputs of its modules:
+        #: ``<instance>.<input>`` -> member of ``<cluster>_t``. The user sets all of them.
+        self.inputs: Dict[str, Dict[str, str]] = {}
+        self._inputs: Dict[str, Dict[str, str]] = {}    # for each module, in its struct
 
     def channel(self, ch: ir.ItemChannel) -> GChannel:
         """The C type of a channel."""
@@ -464,6 +468,9 @@ class GformProgram:
         if len(blocks) != 1 or blocks[0].kind is not ir.ProcKind.STEP:
             raise ProcError(f"'{comp.name}' is not a G-form module: it needs one always_ff "
                             "with guarded actions", getattr(comp, "loc", None))
+        if comp.fields:
+            raise ProcError(f"'{comp.fields[0].name}' of '{comp.name}': a plain port at a G-form "
+                            "module is not supported", comp.fields[0].loc)
         blk, ports = blocks[0], ports_of(self.types, comp, channels)
         functions = Functions(self.types, comp.proc_funcs, f"{name}_fn", self.objects.of(comp))
         n = 0
@@ -582,7 +589,8 @@ class GformProgram:
                     channels: Mapping[str, RunChannel]) -> List[str]:
         """Adds the C of a module that runs; returns its ports in the order of ``run``."""
         if _is_process(comp):
-            ports, self._texts[name], loops = process_run(name, comp, self.types, channels, _ring, self.objects)
+            ports, self._texts[name], loops, self._inputs[name] = process_run(
+                name, comp, self.types, channels, _ring, self.objects)
             self.loops += loops
             return ports
         blk, ports, n, functions = self._read(name, comp, channels)
@@ -644,7 +652,8 @@ class GformProgram:
         """Adds ``<name>_t`` with ``<name>_init`` (state after the reset) and
         ``<name>_run`` for the modules and channels, named as in ``cluster``.
         ``room``: the size of a channel, if not the RTL's; a long run needs much.
-        A module may also have the P-form (:mod:`.pruns`)."""
+        A module may also have the P-form (:mod:`.pruns`). ``inputs[name]`` then
+        says which plain inputs the user sets after ``<name>_init``."""
         if name in self._texts:
             raise ProcError(f"two clusters with the name '{name}'")
         for n in set(room) - {ch.name for ch in channels}:
@@ -652,6 +661,7 @@ class GformProgram:
         ctype = {ch.name: self.run_channel(ch.item_type, room.get(ch.name, ch.capacity))
                  for ch in channels}
         fields, init, step, left = [], [], [], []
+        inputs = self.inputs[name] = {}
         for i, ends in self._ends(modules, channels).items():
             c, f = c_ident(i), f"{name}_{c_ident(i)}"
             if len(set(ends.values())) < len(ends) and _is_process(modules[i]):
@@ -659,6 +669,7 @@ class GformProgram:
                 raise ProcError(f"'{modules[i].name}' has both ends of a channel, which is not "
                                 "supported for a P-form module", getattr(modules[i], "loc", None))
             ports = self._run_module(f, modules[i], {p: ctype[n] for p, n in ends.items()})
+            inputs.update({f"{i}.{n}": f"m_{c}.{m}" for n, m in self._inputs.get(f, {}).items()})
             args = "".join(f", &t->c_{c_ident(ends[p])}" for p in ports)
             fields += [f"    {f}_t m_{c};", f"    uint8_t awake_{c};"]
             init.append(f"    {f}_init(&t->m_{c}); t->awake_{c} = 1;")

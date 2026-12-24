@@ -93,6 +93,17 @@ def ports_of(types: TypeTable, comp: ir.DataTypeComponent, channels: Mapping) ->
     return ports
 
 
+def inputs_of(types: TypeTable, comp: ir.DataTypeComponent, base: str = "") -> Dict[str, Tuple[Ty, str]]:
+    """The plain inputs of a module, name: (type, C text): members ``in_<name>`` of
+    ``base``. The user sets them before the first call, and they keep their value."""
+    inputs = {}
+    for f in comp.fields:
+        if not isinstance(f, ir.FieldInOut) or f.is_out or f.is_inout:
+            raise ProcError(f"'{f.name}' of '{comp.name}': only plain inputs are supported", f.loc)
+        inputs[f.name] = (types.ty(f.datatype), f"{base}in_{c_ident(f.name)}")
+    return inputs
+
+
 class Functions:
     """The functions of one module as static C functions, made on first use.
     ``prefix`` keeps them apart from those of other modules, ``objects`` are
@@ -203,6 +214,8 @@ class StmtEmitter(Scope):
         self._depth = 0
         self.objects = functions.objects
         self._temporaries = 0
+        #: The plain inputs of the module (``inputs_of``), below all locals.
+        self.inputs: Dict[str, Tuple[Ty, str]] = {}
 
     # ---- the scope
 
@@ -213,7 +226,7 @@ class StmtEmitter(Scope):
                     raise ProcError(f"'{name}' is declared more than once here: "
                                     "give each its own name")
                 return d[name]
-        return None
+        return self.inputs.get(name)
 
     def call_type(self, e):
         pc = port_call(e)
@@ -446,6 +459,8 @@ class StmtEmitter(Scope):
             known = self.lookup(e.name)
             if known is None:
                 raise ProcError(f"unknown name '{e.name}'", e.loc)
+            if known is self.inputs.get(e.name):
+                raise ProcError(f"an assignment to the input '{e.name}'", e.loc)
             if known[0].count:
                 raise ProcError(f"an assignment to the whole array '{e.name}'", e.loc)
             return known

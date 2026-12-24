@@ -8,6 +8,11 @@ control flow is that of the source. All locals live in the frame.
 It can also wait in a task of an object outside the module (:mod:`.objects`):
 the thread is then called again until the task says that it is over.
 
+A plain input of the module is a constant, such as a number that tells several
+copies of it apart: the member ``in_<name>`` of ``<process>_ports_t``, which the
+user sets before the process starts. It must not change after that, in the RTL
+either: nothing here checks it.
+
 A channel is a ring that holds as many items as the buffers of the ``rv_if``
 do, or more. Order and contents are those of the RTL; time is not modelled. A
 macro ``ZSP_ON_PUSH(channel, item)``, two pointers, defined before the text
@@ -30,7 +35,7 @@ import zuspec.ir.core as ir
 
 from .expr import PRELUDE
 from .objects import Objects
-from .stmts import Functions, StmtEmitter, children, forever, port_call, ports_of, waits, walk
+from .stmts import Functions, StmtEmitter, children, forever, inputs_of, port_call, ports_of, waits, walk
 from .types import ProcError, Ty, TypeTable, c_ident
 
 HEAD = """\
@@ -198,6 +203,7 @@ class _Run(StmtEmitter):
     def __init__(self, process: "_Process"):
         super().__init__(process.types, process.functions, "v_")
         self.ports = process.ports
+        self.inputs = process.inputs
         # The names as they are at the loop: C names come out as in the process.
         self._names = [{n: v and (v[0], "v_" + v[1][len(process.prefix):]) for n, v in d.items()}
                        for d in process._names]
@@ -396,6 +402,9 @@ class PformProgram:
         self._processes: Dict[str, str] = {}
         #: The innermost loops that wait, of all processes so far.
         self.loops: List[Loop] = []
+        #: For each process its plain inputs: name -> member of its ports struct.
+        #: The user sets all of them.
+        self.inputs: Dict[str, Dict[str, str]] = {}
 
     def channel(self, item_type: ir.DataType, capacity: int) -> Channel:
         """The channel type for an ``ItemChannel``'s item type and capacity."""
@@ -422,6 +431,8 @@ class PformProgram:
         ports = ports_of(self.types, comp, channels)
         functions = Functions(self.types, comp.proc_funcs, f"{name}_fn", self.objects.of(comp))
         p = _Process(name, self.types, functions, ports)
+        members = inputs_of(self.types, comp)
+        p.inputs = inputs_of(self.types, comp, "l->io->")
         try:
             p.list(blocks[0].body, top=True)
         except ProcError as err:
@@ -429,9 +440,11 @@ class PformProgram:
                 err.loc = blocks[0].loc
             raise
         self.loops += p.loops
+        self.inputs[name] = {n: c for n, (_, c) in members.items()}
         self._processes[name] = functions.text() + "\n" + _PROCESS.format(
             name=name, body="\n".join(p.lines), runs="".join(f"{x}\n" for x in p.runs),
-            ports="\n".join(f"    {ch.c_name} *{c_ident(n)};" for n, (_, ch) in ports.items()),
+            ports="\n".join([*(f"    {ch.c_name} *{c_ident(n)};" for n, (_, ch) in ports.items()),
+                             *(f"    {self.types.declare(t, c)};" for t, c in members.values())]),
             locals="\n".join(f"    {d}" for d in p.declarations()))
 
     def text(self) -> str:

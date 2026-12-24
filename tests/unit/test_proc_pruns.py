@@ -132,7 +132,7 @@ def generate(src, room, bind=None):
     assert chans is not None, [str(e) for e in cm.reporter.errors]
     comps = {}
     for name, m in cm.instances.items():
-        mm = ModuleMapper(types.map_type)
+        mm = ModuleMapper(types.map_type, inputs=True)
         comps[name] = mm.map(m)
         assert comps[name] is not None, [str(e) for e in mm.reporter.errors]
     prog = GformProgram(types.types)
@@ -143,7 +143,7 @@ def generate(src, room, bind=None):
     return prog, {ch.name: prog.run_channel(ch.item_type, room.get(ch.name, ch.capacity)) for ch in chans}
 
 
-def run(d, src, inputs, room=1, slow=True, edit=lambda t: t, bind=None):
+def run(d, src, inputs, room=1, slow=True, edit=lambda t: t, bind=None, values=""):
     """({pin: its items}, busy calls) for ``inputs``, {pin: items as numbers}."""
     prog, ct = generate(src, room, bind)
     outs = [n for n in ct if re.fullmatch(r"o\d", n)]
@@ -163,7 +163,7 @@ def run(d, src, inputs, room=1, slow=True, edit=lambda t: t, bind=None):
         edit(prog.text()), *text, f"#define WHEN ({int(not slow)} || rand() % 3)",
         # plenty and little input in turns: a module must also wake after a long wait
         "#define COMES (n / 64 % 2 ? WHEN : WHEN && rand() % 8 == 0)" if slow else "#define COMES 1",
-        "int main(void) { static sys_t t; uint32_t n, k, calls = 0; sys_init(&t);", p.set_objects(prog),
+        "int main(void) { static sys_t t; uint32_t n, k, calls = 0; sys_init(&t);", p.set_objects(prog), values,
         "for (n = 0; n < 100000; n++) {", *take, *give, "calls += sys_run(&t) != 0; }",
         'fprintf(stderr, "%u", calls); return 0; }']))
     r = subprocess.run(["gcc", "-Wall", "-Werror", "-Wno-unused-function", "-g", "-fsanitize=undefined,address",
@@ -293,3 +293,24 @@ def test_object_in_a_run(tmp_path):
         got, _ = run(tmp_path, alone(body), {"i0": [v << 4 for v in (40, *vs)]}, room, bind=p.board(tmp_path))
         assert got == {"o0": [(v & 15) - (v & 8) * 2 & 255 for v in vs]}
         assert p.log(tmp_path) == [x for v in vs for x in (f"add {v}", f"low {v}")]
+
+
+@pytest.mark.parametrize("room", [1, 64])
+def test_plain_inputs(tmp_path, room):
+    """Two copies of a module that only their input tells apart."""
+    body = p.PLAIN_BODY.replace("i.get(v)", "i.get(d); v = {d.a}").replace("logic [7:0] v;", "logic [7:0] v; desc_t d;")
+    src = alone(body).replace("rv_if.prod o);", "rv_if.prod o" + p.PLAIN.replace("desc_t", "tp::desc_t") + ");")
+    src = src.replace(".o(o0));", ".o(m), .who(3'd5), .base('0));\n"
+                      "  tag t (.clk, .rst, .i(m), .o(o0), .who(8'd7));")
+    src = src.replace("  eng u (", "  rv_if #(.T(logic [7:0])) m (.*);\n  eng u (")
+    src += """
+module tag (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o, input bit [7:0] who);
+  always begin logic [7:0] v; i.get(v); o.put(v ^ who); end
+endmodule
+"""
+    prog, _ = generate(src, room)
+    names = prog.inputs["sys"]
+    assert set(names) == {"u.who", "u.base", "t.who"}
+    text = f"t.{names['u.who']} = 5; t.{names['u.base']}.a = 100; t.{names['t.who']} = 128;"
+    got, _ = run(tmp_path, src, {"i0": [v << 4 for v in (10, 3, 4, 0, 20, 0)]}, room, values=text)
+    assert got["o0"] == [v ^ 128 for v in (115, 5, 4, 0, 9, 125, 0, 9)]

@@ -117,11 +117,11 @@ def set_objects(prog):
     return " ".join(f"{{ static board_t b; {p} = &b; }}" for p in prog.objects.pointers.values())
 
 
-def generate(body, ti="logic [7:0]", to="logic [7:0]", caps=(1, 1), extra="", bind=None):
+def generate(body, ti="logic [7:0]", to="logic [7:0]", caps=(1, 1), extra="", bind=None, plain="", pins=""):
     """The program for a module with the always body ``body``, which can call
     the object ``score``; ``bind``: the C for it."""
     src = f"""
-module eng (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o);
+module eng (input logic clk, input logic rst, rv_if.cons i, rv_if.prod o{plain});
   import tp::*;
 {extra}
   always begin
@@ -133,7 +133,7 @@ module top (input logic clk, input logic rst);
   rv_if #(.T({ti})) a (.clk(clk), .rst(rst));
   rv_if #(.T({to})) b (.clk(clk), .rst(rst));
   board score (.clk(clk));
-  eng u (.clk(clk), .rst(rst), .i(a.cons), .o(b.prod));
+  eng u (.clk(clk), .rst(rst), .i(a.cons), .o(b.prod){pins});
 endmodule
 """
     c, sm = pyslang.ast.Compilation(), pyslang.SourceManager()
@@ -143,7 +143,7 @@ endmodule
     assert not errs, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errs)
     top = next(t for t in c.getRoot().topInstances if t.name == "top")
     types = TypeMapper(SVToZuspecConfig(), ErrorReporter())
-    mm = ModuleMapper(types.map_type)
+    mm = ModuleMapper(types.map_type, inputs=bool(plain))
     comp = mm.map(next(m for m in top.body if m.name == "u"))
     assert comp is not None, [str(e) for e in mm.reporter.errors]
     p = PformProgram(types.types)
@@ -154,7 +154,7 @@ endmodule
     return p, chans
 
 
-def run(tmp_path, items, *args, **kw):
+def run(tmp_path, items, *args, values="", **kw):
     p, ch = generate(*args, **kw)
     unpack, pack = "(v)", "(v)"
     if ch["i"].item.struct:
@@ -162,7 +162,7 @@ def run(tmp_path, items, *args, **kw):
     if ch["o"].item.struct:
         pack = p.types.pack(ch["o"].item, "v")
     text = p.text() + f"#define FROM(v) {unpack}\n#define TO(v) {pack}\n" + MAIN
-    text = text.replace("argn = c;", set_objects(p) + " argn = c;")
+    text = text.replace("argn = c;", set_objects(p) + values + " argn = c;")
     for name, c in (("IN", ch["i"]), ("OUT", ch["o"])):
         text = text.replace(f"{name}_p", f"{c.c_name}_p").replace(f"static {name} ", f"static {c.c_name} ")
     (tmp_path / "m.c").write_text(text)
@@ -577,3 +577,24 @@ def test_object_refused_with_position(call, bind, text):
         generate(f"logic [7:0] n;\n i.get(n);\n {call}\n o.put(n);", bind=bind)
     assert text in str(e.value)
     assert str(e.value).startswith("m.sv:8:"), str(e.value)
+
+
+PLAIN = ", input bit [2:0] who, input desc_t base"
+# a wait, and a loop that becomes a run; a local that hides an input
+PLAIN_BODY = """
+    logic [7:0] v; bit go;
+    i.get(v); o.put(v + 8'(who) + base.a);
+    go = 1;
+    while (go) begin i.get(v); go = v != 0; if (v[0]) o.put(8'(who)); else o.put(v); end
+    begin bit [7:0] who; who = 8'd9; o.put(who); end
+"""
+
+
+@pytest.mark.parametrize("caps", [(1, 1), (16, 16)])
+def test_plain_inputs(tmp_path, caps):
+    kw = dict(caps=caps, plain=PLAIN.replace("desc_t", "tp::desc_t"), pins=", .who(3'd5), .base('0)")
+    p, _ = generate(PLAIN_BODY, **kw)
+    assert p.inputs == {"eng": {"who": "in_who", "base": "in_base"}}
+    assert [x.why is None for x in p.loops] == [caps == (16, 16)]
+    got = run(tmp_path, [10, 3, 4, 0, 20, 0], PLAIN_BODY, values=" p.in_who = 5; p.in_base.a = 100;", **kw)
+    assert got == [115, 5, 4, 0, 9, 125, 0, 9]

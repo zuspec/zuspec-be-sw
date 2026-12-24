@@ -5,9 +5,12 @@ from, but it is no thread: it is one more function that the cluster calls when
 items or places have come at one of its channels. Where it has to wait, it
 keeps the place in ``at`` and returns 0. The next call tests again, so a call
 for nothing does no harm, and no channel needs to know who waits for it.
+A process that waits in a task of an object (:mod:`.objects`) returns 1: the
+cluster calls it again each time, and says that it is not at rest.
 
 Such a module needs no ``(* fw_choice *)``: it sees its channels only through
-``get`` and ``put``, so its result cannot depend on when items arrive.
+``get`` and ``put``, so its result cannot depend on when items arrive. What an
+object gives can depend on it; its C has to care for that.
 """
 from typing import Callable, List, Mapping, Tuple
 
@@ -15,6 +18,7 @@ import zuspec.ir.core as ir
 
 from .pform import Loop as RunLoop
 from .pform import _channel, _Process, _Run
+from .objects import Objects
 from .stmts import Functions, ports_of
 from .types import ProcError, TypeTable, c_ident
 
@@ -24,7 +28,8 @@ typedef struct {{
 {locals}
 }} {name}_t;
 static inline void {name}_init({name}_t *l) {{ memset(l, 0, sizeof(*l)); }}
-{runs}/* goes on until it has to wait; it can do no more then */
+{runs}/* goes on until it has to wait. Returns 0 if it can do no more then, 1 if it
+   waits in a task of an object: call it again */
 static int {name}_run({params}) {{
     switch (l->at) {{
     case 0:;
@@ -73,12 +78,17 @@ class _ClusterProcess(_Process):
     def run_call(self, name, ports):
         return f"{name}({', '.join(['l', *(f'c_{c_ident(p)}' for p in ports)])})"
 
+    def wait_until(self, test, what):
+        self.out(f"l->at = {self.places}; /* {what} */ /* fall through */")
+        self.out(f"case {self.places}:")
+        self.out(f"if (!{test}) return 1;")
+        self.places += 1
+
     def channel_call(self, port, method, args):
         ch = _channel(self.ports, port, method, args)
         c, get = f"c_{c_ident(port)}", method == "get"
-        # as in pform: what a put sends is computed after the wait
         if not get:
-            value = self.em.assign(args[0], ch.item)
+            value = self.to_put(args[0], ch.item)
         self.out(f"l->at = {self.places}; /* {port}.{method} */ /* fall through */")
         self.out(f"case {self.places}:")
         self.out(f"if (!{ch.c_name}_{'items' if get else 'places'}({c})) return 0;")
@@ -94,15 +104,16 @@ class _ClusterProcess(_Process):
 
 
 def process_run(name: str, comp: ir.DataTypeComponent, types: TypeTable, channels: Mapping[str, tuple],
-                ring: Callable) -> Tuple[List[str], str, List[RunLoop]]:
+                ring: Callable, objects: Objects) -> Tuple[List[str], str, List[RunLoop]]:
     """(the ports in the order of ``<name>_run``, the C, its loops) of the P-form
-    module ``comp``. ``ring(channel)`` is the number of places in the ring."""
+    module ``comp``. ``ring(channel)`` is the number of places in the ring,
+    ``objects`` has the C of the objects it calls."""
     blocks = comp.proc_blocks
     if len(blocks) != 1:
         raise ProcError(f"'{comp.name}' is not a P-form module: it needs one process "
                         "that waits in get and put", getattr(comp, "loc", None))
     ports = ports_of(types, comp, channels)
-    functions = Functions(types, comp.proc_funcs, f"{name}_fn")
+    functions = Functions(types, comp.proc_funcs, f"{name}_fn", objects.of(comp))
     p = _ClusterProcess(name, types, functions, ports, ring)
     try:
         p.list(blocks[0].body, top=True)

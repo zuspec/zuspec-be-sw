@@ -12,7 +12,8 @@ from typing import Dict, FrozenSet, List, Mapping, Optional, Tuple
 import zuspec.ir.core as ir
 
 from .expr import ExprEmitter
-from .types import ProcError, Ty, TypeTable, c_ident, const, mask, word
+from .objects import Method, ModuleObjects
+from .types import ProcError, Ty, TypeTable, c_ident, const, cut, mask, word
 from .widths import Scope, array_of
 
 _AUG = {ir.AugOp.Add: ir.BinOp.Add, ir.AugOp.Sub: ir.BinOp.Sub, ir.AugOp.Mult: ir.BinOp.Mult,
@@ -94,10 +95,13 @@ def ports_of(types: TypeTable, comp: ir.DataTypeComponent, channels: Mapping) ->
 
 class Functions:
     """The functions of one module as static C functions, made on first use.
-    ``prefix`` keeps them apart from those of other modules."""
+    ``prefix`` keeps them apart from those of other modules, ``objects`` are
+    those that the module calls, in its functions or elsewhere."""
 
-    def __init__(self, types: TypeTable, funcs=(), prefix: str = "fn"):
+    def __init__(self, types: TypeTable, funcs=(), prefix: str = "fn",
+                 objects: Optional[ModuleObjects] = None):
         self.types, self.prefix = types, prefix
+        self.objects = objects or ModuleObjects()
         self._funcs = {f.name: f for f in funcs}
         self._done: Dict[str, Optional[str]] = {}
 
@@ -120,6 +124,22 @@ class Functions:
             raise ProcError(f"'{f.name}' has {len(params)} arguments, called with {len(e.args)}")
         args = [em.assign(a, self.types.ty(p.datatype)) for a, p in zip(e.args, params)]
         return f"{self._c_name(f)}({', '.join(args)})"
+
+    def calls_object(self, node) -> bool:
+        """Whether ``node`` calls an object, itself or in a function."""
+        todo, seen = [node], set()
+        while todo:
+            for x in walk(todo.pop()):
+                if not isinstance(x, ir.ExprCall):
+                    continue
+                pc = port_call(x)
+                if pc and pc[0] in self.objects:
+                    return True
+                name = self._name(x)
+                if name in self._funcs and name not in seen:
+                    seen.add(name)
+                    todo += self._funcs[name].body
+        return False
 
     def _c_name(self, f) -> str:
         return f"{self.prefix}_{c_ident(f.name)}"
@@ -181,6 +201,8 @@ class StmtEmitter(Scope):
         #: maps to None where it could mean one of two locals.
         self._names: List[Dict[str, Optional[Tuple[Ty, str]]]] = [{}]
         self._depth = 0
+        self.objects = functions.objects
+        self._temporaries = 0
 
     # ---- the scope
 
@@ -194,12 +216,65 @@ class StmtEmitter(Scope):
         return None
 
     def call_type(self, e):
-        if port_call(e):
-            raise ProcError("a channel call inside an expression")
+        pc = port_call(e)
+        if pc and pc[0] in self.objects:
+            m = self.objects.method(*pc)
+            if m.returns is None:
+                raise ProcError(f"'{m.name}' has no result")
+            return m.returns
+        if pc:
+            return self.channel_type(*pc)
         return self.functions.type(e)
 
     def call_text(self, e, emitter):
+        pc = port_call(e)
+        if pc and pc[0] in self.objects:
+            w = self.call_type(e).width
+            m = self.objects.method(*pc)
+            call = m.call([emitter.assign(a, t) for a, t in zip(pc[2], m.args)])
+            return cut(f"(({word(w)}){call})", w, w)
+        if pc:
+            return self.channel_text(*pc)
         return self.functions.call(e, emitter)
+
+    def channel_type(self, port: str, method: str, args: List[ir.Expr]) -> Ty:
+        raise ProcError("a channel call inside an expression")
+
+    def channel_text(self, port: str, method: str, args: List[ir.Expr]) -> str:
+        """The C text of a call that ``channel_type`` knows."""
+        raise NotImplementedError
+
+    def temporary(self, ty: Ty) -> str:
+        """The name of a new local, for ``lookup``; not one of the source."""
+        self._temporaries += 1
+        name = f"<t{self._temporaries}>"
+        self.declare(name, ty)
+        return name
+
+    # ---- calls of objects as statements
+
+    def object_call(self, s: ir.StmtExpr, m: Method, args: List[ir.Expr]) -> None:
+        if m.returns is not None:
+            self.out(f"(void){self.em.scope.call_text(s.expr, self.em)};")
+            return
+        # A task goes on after a wait with the values from before it.
+        names = [self.temporary(t) if out or m.is_task else None for t, out in zip(m.args, m.out)]
+        texts = []
+        for a, t, out, n in zip(args, m.args, m.out, names):
+            texts.append(self.lookup(n)[1] if n else self.em.assign(a, t))
+            if n and not out:
+                self.out(f"{texts[-1]} = {self.em.assign(a, t)};")
+        if m.is_task:
+            self.object_wait(m, texts)
+        else:
+            self.out(f"{m.call(texts)};")
+        for a, out, n in zip(args, m.out, names):
+            if out:
+                self.assign(a, ir.ExprRefLocal(name=n))
+
+    def object_wait(self, m: Method, args: List[str]) -> None:
+        """The call of a task, up to its end."""
+        raise ProcError(f"'{m.name}' is a task: it can wait, which only a P-form process can")
 
     def declare(self, name: str, ty: Ty, param: bool = False) -> None:
         c = c_ident(name)
@@ -267,7 +342,7 @@ class StmtEmitter(Scope):
             # or automatic), which is not in the IR: it must not be read.
             whole = frozenset(f.name for f in self.types.structs[ty.struct].fields) \
                 if ty.struct else frozenset([""])
-            _Given(name, whole).flow(rest, frozenset())
+            _Given(name, whole, self.objects).flow(rest, frozenset())
 
     def stmt(self, s: ir.Stmt) -> None:
         if isinstance(s, ir.StmtAssign):
@@ -310,7 +385,11 @@ class StmtEmitter(Scope):
         elif isinstance(s, ir.StmtPass):
             pass
         elif isinstance(s, ir.StmtExpr) and port_call(s.expr):
-            self.channel_call(*port_call(s.expr))
+            pc = port_call(s.expr)
+            if pc[0] in self.objects:
+                self.object_call(s, self.objects.method(*pc), pc[2])
+            else:
+                self.channel_call(*pc)
         else:
             what = s.expr if isinstance(s, ir.StmtExpr) else s
             raise ProcError(f"statement {type(what).__name__} is not supported")
@@ -417,8 +496,8 @@ class _Given:
     """Refuses a read of a local before it has a value. ``whole`` are the
     fields of the local (one, without a name, for a plain value)."""
 
-    def __init__(self, name: str, whole: FrozenSet[str]):
-        self.name, self.whole = name, whole
+    def __init__(self, name: str, whole: FrozenSet[str], objects: ModuleObjects):
+        self.name, self.whole, self.objects = name, whole, objects
 
     def _is(self, e) -> bool:
         return isinstance(e, ir.ExprRefLocal) and e.name == self.name
@@ -468,9 +547,19 @@ class _Given:
                 have = self.write(s.target, have)
                 self.flow(s.body, have)
             elif isinstance(s, ir.StmtExpr) and port_call(s.expr) \
-                    and port_call(s.expr)[1] == "get":
+                    and port_call(s.expr)[1] == "get" and port_call(s.expr)[0] not in self.objects:
                 for a in port_call(s.expr)[2]:
                     have = self.write(a, have)
+            elif isinstance(s, ir.StmtExpr) and port_call(s.expr) \
+                    and port_call(s.expr)[0] in self.objects:
+                pc = port_call(s.expr)
+                args = list(zip(pc[2], self.objects.outputs(pc)))
+                for a, out in args:
+                    if not out:
+                        self.read(a, have)
+                for a, out in args:
+                    if out:
+                        have = self.write(a, have)
             else:
                 self.read(s, have)
                 if isinstance(s, (ir.StmtBreak, ir.StmtContinue, ir.StmtReturn)):

@@ -5,6 +5,9 @@ function that is a ``switch`` over the place it goes on from, with a ``case``
 label at each wait. C allows such a label inside a loop or an ``if``, so the
 control flow is that of the source. All locals live in the frame.
 
+It can also wait in a task of an object outside the module (:mod:`.objects`):
+the thread is then called again until the task says that it is over.
+
 A channel is a ring that holds as many items as the buffers of the ``rv_if``
 do, or more. Order and contents are those of the RTL; time is not modelled. A
 macro ``ZSP_ON_PUSH(channel, item)``, two pointers, defined before the text
@@ -26,7 +29,8 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 import zuspec.ir.core as ir
 
 from .expr import PRELUDE
-from .stmts import Functions, StmtEmitter, children, forever, port_call, ports_of, waits
+from .objects import Objects
+from .stmts import Functions, StmtEmitter, children, forever, port_call, ports_of, waits, walk
 from .types import ProcError, Ty, TypeTable, c_ident
 
 HEAD = """\
@@ -157,13 +161,14 @@ def _innermost(stmts):
             yield s
 
 
-def _uses(stmts) -> Counter:
-    """How often one pass of ``stmts`` uses each port at most. No loop in it waits."""
+def _uses(stmts, objects=()) -> Counter:
+    """How often one pass of ``stmts`` uses each port at most. No loop in it
+    waits. ``objects`` are names in calls that are no ports."""
     n = Counter()
     for s in stmts:
         if isinstance(s, ir.StmtIf):
-            n += _uses(s.body) | _uses(s.orelse)
-        elif isinstance(s, ir.StmtExpr) and port_call(s.expr):
+            n += _uses(s.body, objects) | _uses(s.orelse, objects)
+        elif isinstance(s, ir.StmtExpr) and port_call(s.expr) and port_call(s.expr)[0] not in objects:
             n[port_call(s.expr)[0]] += 1
     return n
 
@@ -173,7 +178,7 @@ def beat_ports(comp: ir.DataTypeComponent) -> Set[str]:
     ``while (1)`` around the whole: those where a channel with room for many
     items lets a run be long."""
     return {p for b in comp.proc_blocks for s in _innermost(b.body) if not forever(s)
-            for p in _uses(s.body)}
+            for p in _uses(s.body, [o.name for o in comp.shared_objects])}
 
 
 def _channel(ports, port, method, args) -> Channel:
@@ -291,6 +296,7 @@ class _Process(StmtEmitter):
         self.loops: List[Loop] = []
         self.ports = ports          # port: ("get" or "put", its channel)
         self.places = 1
+        self._object_state: Optional[str] = None
         self._item = None
 
     def lookup(self, name):
@@ -300,12 +306,15 @@ class _Process(StmtEmitter):
     def loop(self, s):
         if not waits(s.body) or any(True for _ in _innermost(s.body)):
             return None
-        uses = _uses(s.body)
+        uses = _uses(s.body, self.objects)
         # With room for 2 or 3 rounds a run costs more than it saves (measured).
         small = [p for p, n in uses.items() if p in self.ports and self.ports[p][1].capacity < 4 * n]
         why = None
         if isinstance(s, ir.StmtFor):
             why = "it is a for loop, only while loops become runs"
+        elif any(isinstance(x, ir.ExprAwait) and port_call(x)[0] in self.objects
+                 for b in s.body for x in walk(b)):
+            why = "it can wait in a task of an object"
         elif small:
             why = ", ".join(f"the channel at '{p}' has no room for four rounds" for p in small)
         self.loops.append(Loop(self.name, s.loc, why))
@@ -326,16 +335,42 @@ class _Process(StmtEmitter):
     def run_call(self, name: str, ports) -> str:
         return f"{name}(tb, l)"
 
+    def to_put(self, e, item: Ty) -> str:
+        """What a put sends, as C for the place after its wait. It depends on
+        locals only, and they do not change in the wait: it is computed there,
+        straight into the channel. What an object gives can change."""
+        if self.functions.calls_object(e):
+            t = self.temporary(item)
+            self.out(f"{self.lookup(t)[1]} = {self.em.assign(e, item)};")
+            return self.lookup(t)[1]
+        return self.em.assign(e, item)
+
+    def object_wait(self, m, args):
+        self.out(f"{self.object_state} = 0;")
+        self.wait_until(m.call(args, self.object_state), m.name)
+
+    @property
+    def object_state(self) -> str:
+        """One local for all tasks: only one is under way."""
+        if self._object_state is None:
+            self._object_state = self.lookup(self.temporary(Ty(64)))[1]
+        return self._object_state
+
+    def wait_until(self, test: str, what: str) -> None:
+        """Calls ``test`` in every turn of the thread until it holds."""
+        self.places += 1
+        self.out(f"ret->idx = {self.places}; /* {what} */ /* fall through */")
+        self.out(f"case {self.places}:")
+        self.out(f"if (!{test}) return ret;")
+
     def channel_call(self, port, method, args):
         ch = _channel(self.ports, port, method, args)
         c = f"l->io->{c_ident(port)}"
         get = method == "get"
-        # What a put sends depends on locals only, and they do not change in
-        # the wait: it is computed after it, straight into the channel.
         if get:
             self._item = (ch.item, f"{c}->q[{c}->r]")
         else:
-            value = self.em.assign(args[0], ch.item)
+            value = self.to_put(args[0], ch.item)
         self.places += 1
         self.out(f"ret->idx = {self.places}; /* {port}.{method} */ /* fall through */")
         self.out(f"case {self.places}:")
@@ -355,6 +390,8 @@ class PformProgram:
 
     def __init__(self, types: Mapping[str, ir.DataType]):
         self.types = TypeTable(types)
+        #: The C of the objects that the processes call: ``objects.bind``.
+        self.objects = Objects(self.types)
         self._channels: Dict[Tuple[str, int], Channel] = {}
         self._processes: Dict[str, str] = {}
         #: The innermost loops that wait, of all processes so far.
@@ -383,7 +420,7 @@ class PformProgram:
         if name in self._processes:
             raise ProcError(f"two processes with the name '{name}'")
         ports = ports_of(self.types, comp, channels)
-        functions = Functions(self.types, comp.proc_funcs, f"{name}_fn")
+        functions = Functions(self.types, comp.proc_funcs, f"{name}_fn", self.objects.of(comp))
         p = _Process(name, self.types, functions, ports)
         try:
             p.list(blocks[0].body, top=True)
@@ -402,5 +439,5 @@ class PformProgram:
         chans: List[str] = [_CHANNEL.format(name=c.c_name, cap=c.capacity,
                                             item=self.types.store(c.item))
                             for c in self._channels.values()]
-        return "\n".join([HEAD, PRELUDE, self.types.declarations(), *chans,
+        return "\n".join([HEAD, self.objects.text(), PRELUDE, self.types.declarations(), *chans,
                           *self._processes.values()])

@@ -41,6 +41,7 @@ import zuspec.ir.core as ir
 from .choice import depends_on_time
 from .expr import PRELUDE
 from .pruns import RunLoop, process_run
+from .objects import Objects
 from .stmts import Functions, StmtEmitter, port_call, ports_of, walk
 from .types import ProcError, Ty, TypeTable, c_ident
 
@@ -235,22 +236,14 @@ class _Module(StmtEmitter):
                             f"call for this port: it has {', '.join(methods[way])}")
         return ch, f"p_{c_ident(port)}"
 
-    def call_type(self, e):
-        pc = port_call(e)
-        if pc is None:
-            return self.functions.type(e)
-        port, method, args = pc
+    def channel_type(self, port, method, args):
         ch, _ = self._port(port, {"get": ("has", "item"), "put": ("room",)}, method, args, 0)
         return ch.item if method == "item" else Ty(1)
 
-    def call_text(self, e, emitter):
-        pc = port_call(e)
-        if pc is None:
-            return self.functions.call(e, emitter)
-        self.call_type(e)
-        ch, c = self.ports[pc[0]][1], f"p_{c_ident(pc[0])}"
-        text = f"{ch.c_name}_{pc[1]}({c})"
-        return f"(*{text})" if pc[1] == "item" else text
+    def channel_text(self, port, method, args):
+        self.channel_type(port, method, args)
+        text = f"{self.ports[port][1].c_name}_{method}(p_{c_ident(port)})"
+        return f"(*{text})" if method == "item" else text
 
     # ---- statements
 
@@ -316,6 +309,10 @@ class _Module(StmtEmitter):
     def action(self, s) -> None:
         if not isinstance(s, ir.StmtIf) or "fw_action" not in s.pragmas or s.orelse:
             raise ProcError("a statement that is not a guarded action", getattr(s, "loc", None))
+        if self.functions.calls_object(s.test):
+            # It would be called more or less often than in the RTL, and a
+            # module at rest would not see its result change.
+            raise ProcError("a call of an object in the guard of an action", s.test.loc or s.loc)
         self._in_action = True
         self.out(f"/* {c_ident(str(s.pragmas['fw_action']))} */")
         self.list([s])
@@ -355,13 +352,10 @@ class _RunModule(_Module):
         return ([f"{name}_t s0, *const s = &s0;   /* without its arrays: they stay at sp */",
                  *(f"s0.{c} = sp->{c};" for c in one)], [f"sp->{c} = s0.{c};" for c in one])
 
-    def call_text(self, e, emitter):
-        pc = port_call(e)
-        if pc is None:
-            return self.functions.call(e, emitter)
-        self.call_type(e)
-        p = c_ident(pc[0])
-        return f"q_{p}[(i_{p} + k_{p}) & m_{p}]" if pc[1] == "item" else f"(k_{p} < n_{p})"
+    def channel_text(self, port, method, args):
+        self.channel_type(port, method, args)
+        p = c_ident(port)
+        return f"q_{p}[(i_{p} + k_{p}) & m_{p}]" if method == "item" else f"(k_{p} < n_{p})"
 
     def channel_call(self, port, method, args):
         if not self._in_action:
@@ -405,10 +399,10 @@ def _located(blk):
         raise
 
 
-def _calls(node) -> List[str]:
+def _calls(node, objects) -> List[str]:
     """The ports that are loaded or popped below ``node``, each once."""
     calls = (port_call(x) for x in walk(node) if isinstance(x, ir.ExprCall))
-    return list(dict.fromkeys(c[0] for c in calls if c and c[1] in ("load", "pop")))
+    return list(dict.fromkeys(c[0] for c in calls if c and c[0] not in objects and c[1] in ("load", "pop")))
 
 
 def _is_process(comp: ir.DataTypeComponent) -> bool:
@@ -422,6 +416,8 @@ class GformProgram:
 
     def __init__(self, types: Mapping[str, ir.DataType]):
         self.types = TypeTable(types)
+        #: The C of the objects that the modules call: ``objects.bind``.
+        self.objects = Objects(self.types)
         self._channels: Dict[Tuple[Ty, int, int], GChannel] = {}
         self._run_channels: Dict[Tuple[Ty, int], RunChannel] = {}
         self._texts: Dict[str, str] = {}
@@ -469,7 +465,7 @@ class GformProgram:
             raise ProcError(f"'{comp.name}' is not a G-form module: it needs one always_ff "
                             "with guarded actions", getattr(comp, "loc", None))
         blk, ports = blocks[0], ports_of(self.types, comp, channels)
-        functions = Functions(self.types, comp.proc_funcs, f"{name}_fn")
+        functions = Functions(self.types, comp.proc_funcs, f"{name}_fn", self.objects.of(comp))
         n = 0
         while n < len(blk.body) and isinstance(blk.body[n], ir.StmtAnnAssign):
             n += 1
@@ -586,7 +582,7 @@ class GformProgram:
                     channels: Mapping[str, RunChannel]) -> List[str]:
         """Adds the C of a module that runs; returns its ports in the order of ``run``."""
         if _is_process(comp):
-            ports, self._texts[name], loops = process_run(name, comp, self.types, channels, _ring)
+            ports, self._texts[name], loops = process_run(name, comp, self.types, channels, _ring, self.objects)
             self.loops += loops
             return ports
         blk, ports, n, functions = self._read(name, comp, channels)
@@ -609,7 +605,7 @@ class GformProgram:
                                     f"does not keep that: {why[0]}. If each such result is right, say so: "
                                     f"(* fw_choice *) before 'module'", why[1])
             for s in actions:
-                uses = _calls(s)
+                uses = _calls(s, functions.objects)
                 if not uses:
                     continue            # nothing to repeat: its state changes, no item moves
                 x, _ = emitter()
@@ -686,7 +682,7 @@ class GformProgram:
 
     def text(self) -> str:
         """The whole C file."""
-        return "\n".join([HEAD, PRELUDE, self.types.declarations(),
+        return "\n".join([HEAD, self.objects.text(), PRELUDE, self.types.declarations(),
                           *map(self._channel_text, self._channels.values()),
                           *map(self._run_channel_text, self._run_channels.values()),
                           *self._texts.values()])

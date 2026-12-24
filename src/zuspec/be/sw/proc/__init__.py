@@ -4,6 +4,7 @@
 - :mod:`.widths`: the SystemVerilog type (width and sign) of an expression
 - :mod:`.expr`: expressions as C text
 - :mod:`.stmts`: statements and functions
+- :mod:`.objects`: objects outside a module that it calls, as C the user writes
 - :mod:`.pform`: processes that wait in ``get`` and ``put``, and their channels
 - :mod:`.gform`: modules of guarded actions, clock by clock
   or many clocks at once, and their channels

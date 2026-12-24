@@ -529,7 +529,8 @@ class GformProgram:
             fields.append(f"    {ty} c_{c_ident(ch.name)};")
             reset.append(f"    {c}.put = {c}.mv = {c}.get; {c}.load = {c}.pop = {c}.busy = 0;")
             wake = [f" if (r & {bit}) t->awake_{c_ident(e.inst)} = 1;"
-                    for bit, e in ((1, ch.consumer), (2, ch.producer)) if not e.is_pins]
+                    for bit, e in ((1, ch.consumer), (2, ch.producer))
+                    if not e.is_pins and not e.idle]
             commit.append(f"    if ({c}.busy) {{ r = {ty}_commit(&{c});{''.join(wake)} }}")
         left = [f"t->awake_{c_ident(i)}" for i in modules] + \
                [f"t->c_{c_ident(ch.name)}.busy" for ch in channels]
@@ -558,7 +559,7 @@ class GformProgram:
         at: Dict[str, Dict[str, str]] = {i: {} for i in modules}
         for ch in channels:
             for end in (ch.producer, ch.consumer):
-                if end.is_pins:
+                if end.is_pins or end.idle:
                     continue
                 if end.inst not in at:
                     raise ProcError(f"channel '{ch.name}' is at '{end.inst}', "
